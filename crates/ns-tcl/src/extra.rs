@@ -29,7 +29,7 @@ fn c_str(p: *const c_char) -> String {
     }
     // SAFETY: Tcl returns NUL-terminated strings that live at least until
     // the next call on the same object.
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    crate::tcl_bytes_to_string(unsafe { CStr::from_ptr(p) }.to_bytes())
 }
 
 impl TclInterp {

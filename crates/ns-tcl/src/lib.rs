@@ -23,6 +23,7 @@
 mod extra;
 mod ffi;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -50,24 +51,75 @@ fn init_library() {
     });
 }
 
-/// Convert Tcl's modified UTF-8 (NUL as `C0 80`) to a Rust string.
-fn tcl_bytes_to_string(bytes: &[u8]) -> String {
-    if bytes.windows(2).any(|w| w == [0xc0, 0x80]) {
-        let mut v = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if i + 1 < bytes.len() && bytes[i] == 0xc0 && bytes[i + 1] == 0x80 {
-                v.push(0);
-                i += 2;
-            } else {
-                v.push(bytes[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8_lossy(&v).into_owned()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
+/// Convert text to the form Tcl 8.6 keeps it in: UTF-8 but for NUL, which is
+/// `C0 80`, and characters above U+FFFF, which are UTF-16 surrogate pairs of
+/// three bytes each.  Tcl reads past its tables, and often crashes, on the
+/// four bytes such a character has in UTF-8.
+fn to_tcl(s: &str) -> Cow<'_, [u8]> {
+    if s.bytes().all(|b| b != 0 && b < 0xf0) {
+        return Cow::Borrowed(s.as_bytes());
     }
+    let mut out = Vec::with_capacity(s.len() + s.len() / 2);
+    let mut utf8 = [0; 4];
+    for c in s.chars() {
+        match c {
+            '\0' => out.extend([0xc0, 0x80]),
+            '\u{10000}'.. => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let [high, low] = unit.to_be_bytes();
+                    // 1110xxxx 10xxxxxx 10xxxxxx
+                    out.extend([
+                        0xe0 | high >> 4,
+                        0x80 | (high & 0x0f) << 2 | low >> 6,
+                        0x80 | low & 0x3f,
+                    ]);
+                }
+            }
+            _ => out.extend(c.encode_utf8(&mut utf8).as_bytes()),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The surrogate at the start of `bytes`, as three bytes.
+fn surrogate(bytes: &[u8]) -> Option<u16> {
+    match *bytes {
+        [0xed, b @ 0xa0..=0xbf, c @ 0x80..=0xbf, ..] => {
+            Some(0xd000 | u16::from(b & 0x3f) << 6 | u16::from(c & 0x3f))
+        }
+        _ => None,
+    }
+}
+
+/// The inverse of [`to_tcl`].  What is not text, such as half a surrogate
+/// pair, becomes U+FFFD.
+fn tcl_bytes_to_string(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    let mut utf8 = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(&first) = rest.first() {
+        let used = if rest.starts_with(&[0xc0, 0x80]) {
+            utf8.push(0);
+            2
+        } else if let Some(high) = surrogate(rest) {
+            let pair = surrogate(&rest[3..]).map(|low| [high, low]);
+            let c = pair.and_then(|pair| char::decode_utf16(pair).next()?.ok());
+            let text = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+            utf8.extend(text.encode_utf8(&mut [0; 4]).as_bytes());
+            if c.is_some() {
+                6
+            } else {
+                3
+            }
+        } else {
+            utf8.push(first);
+            1
+        };
+        rest = &rest[used..];
+    }
+    String::from_utf8_lossy(&utf8).into_owned()
 }
 
 /// Read the string representation of `obj`.
@@ -89,6 +141,7 @@ unsafe fn obj_string(obj: *mut ffi::Tcl_Obj) -> String {
 }
 
 fn new_obj(s: &str) -> *mut ffi::Tcl_Obj {
+    let s = to_tcl(s);
     let len = c_int::try_from(s.len()).unwrap_or(c_int::MAX);
     // SAFETY: the pointer/length pair describes `s`, which Tcl copies.
     unsafe { ffi::Tcl_NewStringObj(s.as_ptr().cast::<c_char>(), len) }
@@ -105,7 +158,7 @@ fn decr(obj: *mut ffi::Tcl_Obj) {
 }
 
 fn cstring(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap_or_default()
+    CString::new(to_tcl(&s.replace('\0', ""))).unwrap_or_default()
 }
 
 thread_local! {
@@ -344,6 +397,7 @@ impl TclInterp {
     }
 
     fn eval_flags(&self, script: &str, flags: c_int) -> ScriptResult {
+        let script = to_tcl(script);
         let len =
             c_int::try_from(script.len()).map_err(|_| Exception::error("script too large"))?;
         // SAFETY: raw live; script pointer/length valid for the call.
@@ -806,6 +860,51 @@ mod tests {
         assert_eq!(i.get_var("b").as_deref(), Some("a\0b"));
         assert_eq!(i.eval("string length $b"), Ok("3".into()));
         assert_eq!(tcl_bytes_to_string(&[b'x', 0xc0, 0x80, b'y']), "x\0y");
+    }
+
+    /// Tcl 8.6 crashes on four-byte sequences: this used to end the process.
+    #[test]
+    fn emoji_reach_tcl_and_come_back() {
+        const HI: &str = "HI \u{1f600}\0\u{10ffff}\u{ffff}\u{e9}";
+        const LOW: &str = "hi \u{1f600}\0\u{10ffff}\u{ffff}\u{e9}";
+        let i = interp();
+        assert_eq!(i.eval_words(&["string", "tolower", HI]), Ok(LOW.into()));
+        // As in tclsh, where such a character has a length of two.
+        assert_eq!(i.eval_words(&["string", "length", HI]), Ok("10".into()));
+        i.register("echo", command(|_, argv| Ok(argv[1].clone())));
+        assert_eq!(
+            i.eval("string tolower [echo {A \u{1f600}}]"),
+            Ok("a \u{1f600}".into())
+        );
+        assert_eq!(i.eval(r"set x \ud83d\ude00"), Ok("\u{1f600}".into()));
+        assert_eq!(
+            i.eval("encoding convertto utf-8 [echo \u{1f600}]"),
+            Ok("\u{f0}\u{9f}\u{98}\u{80}".into())
+        );
+        // Half a pair is no character.
+        assert_eq!(i.eval(r"set x a\ud83db"), Ok("a\u{fffd}b".into()));
+        for name in ["v", "\u{1f600}"] {
+            i.set_var(name, HI).expect("set");
+            assert_eq!(i.get_var(name).as_deref(), Some(HI));
+        }
+        assert_eq!(i.eval("string tolower ${\u{1f600}}"), Ok(LOW.into()));
+        i.set_array_elem("a", "\u{1f600}", HI).expect("set");
+        assert_eq!(i.get_var2("a", Some("\u{1f600}")).as_deref(), Some(HI));
+        assert_eq!(i.eval("array names a"), Ok("\u{1f600}".into()));
+        let list = i.list_join(&["a b", HI]);
+        assert_eq!(i.list_split(&list).expect("list"), ["a b", HI]);
+        let e = i.eval("error {no \u{1f600}}").expect_err("error");
+        assert_eq!(e.message, "no \u{1f600}");
+    }
+
+    #[test]
+    fn every_character_survives_the_conversion() {
+        for c in '\0'..=char::MAX {
+            let text = String::from(c);
+            let tcl = to_tcl(&text);
+            assert!(tcl.iter().all(|&b| b != 0 && b < 0xf0), "{c:?}: {tcl:x?}");
+            assert_eq!(tcl_bytes_to_string(&tcl), text);
+        }
     }
 
     #[test]

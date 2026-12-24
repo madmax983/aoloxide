@@ -714,6 +714,37 @@ proc proxy_proc {} { ns_return 200 text/plain "proxied [ns_conn host]" }
     ok(&srv, "ns_requestauthorize GET / u p 127.0.0.1", "OK");
 }
 
+/// Text from a client with a character above U+FFFF used to crash the server
+/// as soon as a script did anything with it.
+#[test]
+fn emoji_from_clients() {
+    let srv = TestServer::start("", |home| {
+        let lib = home.join("servers/s1/modules/tcl");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("t.tcl"),
+            "ns_register_proc POST /say say_proc\n\
+             proc say_proc {} { ns_return 200 text/plain [string tolower [ns_queryget q]] }",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("servers/s1/pages/say.adp"),
+            "\u{1f41a}<%= [string toupper [ns_queryget q]] %>",
+        )
+        .unwrap();
+    });
+    let form = "application/x-www-form-urlencoded; charset=utf-8";
+    let q = "q=Hey+%F0%9F%A6%80%21";
+    assert_eq!(post(&srv, "/say", form, q).body, "hey \u{1f980}!");
+    // The page's charset here is ISO 8859-1.
+    assert_eq!(
+        post(&srv, "/say.adp", form, q).body,
+        "&#128026;HEY &#129408;!"
+    );
+    ok(&srv, "nsv_set a k \u{1f980}; nsv_get a k", "\u{1f980}");
+    ok(&srv, "ns_urldecode [ns_urlencode \u{1f980}]", "\u{1f980}");
+}
+
 #[test]
 fn adp_commands() {
     let srv = TestServer::start("", |home| {
