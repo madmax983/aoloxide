@@ -16,6 +16,7 @@ Guidance for working on aoloxide, a Rust port of AOLserver 4.5.
 | `verus/` | Verus specs & proofs (run in CI) | |
 | `bench/` | wrk benchmark vs C AOLserver (`bench/build-aolserver.sh`) and an equivalent axum server (`bench/run.sh`; standalone crate, not in the workspace) | |
 | `docs/adr/` | architecture decisions | |
+| `docs/guide.md`, `docs/configuration.md` | user guide and settings reference: update them with any behaviour or setting they describe | |
 | `docs/porting.md` | C → Rust map, deviations, phase plan | |
 
 The original C sources are not vendored; consult
