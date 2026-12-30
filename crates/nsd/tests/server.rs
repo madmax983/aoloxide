@@ -238,8 +238,18 @@ fn adp_errorpage_may_close_the_connection() {
         );
     });
     assert_eq!(srv.get("/err.adp").body, "xsorry");
-    let n = |what: &str| srv.log().iter().filter(|l| l.contains(what)).count();
-    assert_eq!(n("Error: inner"), 1, "{:?}", srv.log());
+    // The page is still running when the client sees the connection close.
+    let n = || {
+        let log = srv.log();
+        log.iter().filter(|l| l.contains("Error: inner")).count()
+    };
+    for _ in 0..500 {
+        if n() > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(n(), 1, "{:?}", srv.log());
     assert_eq!(srv.get("/ok.adp").body, "fine");
 }
 
