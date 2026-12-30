@@ -109,7 +109,7 @@ two names.
 
 | Parameter | Default | |
 |---|---|---|
-| `map` | none | Can repeat.  URLs to run as pages, such as `/*.adp`. |
+| `map` | none | Can repeat.  URLs to run as pages, such as `/*.adp`.  A number after the URL, as in `/news/*.adp 60`, keeps each page's output for that many seconds, whatever the query or cookies: use it only for pages that are the same for everyone, and not with `startpage`. |
 | `displayerror` | `false` | Show script errors in the page. |
 | `detailerror` | `true` | Log the request line and headers with an error.  Cookies and passwords are masked. |
 | `errorpage` | none | A page to run, inside the page that failed, after each script error.  Its first argument is the error message.  Use an absolute path: a relative one starts at the directory of the page that failed. |

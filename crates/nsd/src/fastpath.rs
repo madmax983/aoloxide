@@ -58,7 +58,7 @@ pub fn fastpath_op(conn: &ConnRef) -> Status {
             }
         }
         if let Some(adp) = conn.server.fastpath.diradp.clone() {
-            return crate::adp::adp_request(conn, &adp);
+            return crate::adp::adp_request(conn, &adp, None);
         }
         if let Some(proc_) = conn.server.fastpath.dirproc.clone() {
             return crate::interp::tcl_request(conn, &proc_);

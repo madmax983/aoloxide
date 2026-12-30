@@ -4,7 +4,7 @@ use std::sync::PoisonError;
 
 use ns_script::{wrong_args, Command, Exception, Interp, ScriptResult};
 
-use super::{bool_str, check_args, cmd, int_arg, server};
+use super::{bool_str, check_args, cmd, int_arg, server, time_arg};
 use crate::adp::{self, AdpException};
 use crate::interp::ns_interp;
 use crate::server::{AdpTag, AdpTagKind};
@@ -194,6 +194,7 @@ fn ns_adp_ctl(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
         "displayerror" => Some(&mut a.display),
         "expire" => Some(&mut a.expire),
         "gzip" => Some(&mut a.gzip),
+        "nocache" => Some(&mut a.nocache),
         "stricterror" => Some(&mut a.strict),
         "trace" => Some(&mut a.trace),
         "trimspace" => Some(&mut a.trim),
@@ -303,19 +304,40 @@ fn ns_adp_ident(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     Ok(f.ident.clone())
 }
 
+/// `ns_adp_include ?-cache ttl | -nocache? file ?args ...?`
+/// (`NsTclAdpIncludeObjCmd`).
 fn ns_adp_include(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
-    let mut i = 1;
-    while i < argv.len() && argv[i].starts_with('-') {
-        match argv[i].as_str() {
-            "-nocache" | "-sync" => i += 1,
-            "-cache" => i += 2,
-            _ => break,
+    let flag = argv.get(1).map(String::as_str);
+    let skip = match flag {
+        Some("-nocache") => 2,
+        Some("-cache") => 3,
+        _ => 1,
+    };
+    let Some(file) = argv.get(skip) else {
+        return Err(wrong_args(
+            argv,
+            1,
+            "?-cache ttl | -nocache? file ?args ...?",
+        ));
+    };
+    let args = &argv[skip + 1..];
+    match flag {
+        Some("-nocache") => adp::include_nocache(interp, file, args),
+        Some("-cache") => adp::include_ttl(interp, file, args, Some(ttl_arg(&argv[2])?)),
+        _ => adp::include(interp, file, args),
+    }
+}
+
+/// A time to live; [`time_arg`] takes a negative time as zero, but here it
+/// is an error.
+fn ttl_arg(s: &str) -> Result<std::time::Duration, Exception> {
+    let ttl = time_arg(s)?;
+    if let Some(t) = s.trim_start().strip_prefix('-') {
+        if !time_arg(t)?.is_zero() {
+            return Err(Exception::error(format!("invalid ttl: {s}")));
         }
     }
-    let file = argv
-        .get(i)
-        .ok_or_else(|| wrong_args(argv, 1, "?-cache ttl | -nocache? file ?args ...?"))?;
-    adp::include(interp, file, &argv[i + 1..])
+    Ok(ttl)
 }
 
 fn ns_adp_mimetype(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
@@ -363,19 +385,19 @@ fn ns_adp_stats(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     let srv = server(interp)?;
     let mut out = Vec::new();
     for path in srv.adp_pages.keys(None) {
-        let Some((mtime, size, code)) = srv.adp_pages.get(&path) else {
+        let Some(page) = srv.adp_pages.get(&path) else {
             continue;
         };
         out.push(path);
         out.push(interp.list_from(&[
             "mtime".into(),
-            mtime.to_string(),
+            page.mtime.to_string(),
             "size".into(),
-            size.to_string(),
+            page.size.to_string(),
             "blocks".into(),
-            code.blocks.len().to_string(),
+            page.code.blocks.len().to_string(),
             "scripts".into(),
-            code.nscripts().to_string(),
+            page.code.nscripts().to_string(),
         ]));
     }
     Ok(interp.list_from(&out))

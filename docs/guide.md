@@ -191,6 +191,32 @@ proc price_tag {attrs} {
 <p>Coffee: <price amount="3.5"></p>
 ```
 
+**Keep the output of a slow page.**  `ns_adp_include -cache` runs a page once and replays its output
+for a number of seconds:
+
+`home/servers/main/pages/news.adp`
+
+```html
+<% ns_adp_include -cache 60 headlines.adp %>
+```
+
+`home/servers/main/pages/headlines.adp`
+
+```html
+<p>Built at <%= [ns_fmttime [ns_time] %H:%M:%S] %></p>
+<% ns_adp_include -nocache clock.adp %>
+```
+
+`home/servers/main/pages/clock.adp`
+
+```html
+<p>Now it is <%= [ns_fmttime [ns_time] %H:%M:%S] %></p>
+```
+
+Reload `/news.adp`: only the second time changes, because a `-nocache` include inside a cached page
+runs on every request.  Everyone gets the same copy, whatever arguments, query or cookies they send,
+so never cache a page that shows something private.  Editing the file starts a new copy.
+
 ## 4. Handle requests in Tcl
 
 For anything that is not a page, register a proc for a method and a URL.

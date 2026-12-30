@@ -7,14 +7,18 @@
 //! `ns_adp_return`) set [`AdpException`] and fail, which stops block
 //! execution; [`exec`] then clears `Return` at the file boundary.
 
+pub mod page;
 pub mod parse;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use ns_core::log::Severity;
 use ns_script::{Exception, Interp, ScriptResult};
 
+pub use page::Page;
+use page::{Embeds, Lookup};
 pub use parse::{AdpCode, Block, ParseOpts};
 
 use crate::conn::{lock_set, ConnRef, Status};
@@ -88,6 +92,11 @@ pub struct AdpState {
     pub detail: bool,
     /// Log every block before it runs (`trace`).
     pub trace: bool,
+    /// Run `-cache` includes without the cache (`ns_adp_ctl nocache`).
+    pub nocache: bool,
+    /// Pages whose cached output is being built, innermost last
+    /// (`refresh` counts them).
+    pub builds: Vec<Embeds>,
     /// Nesting level of the `errorpage` (`errorLevel`): an error inside it
     /// does not run it again.
     pub error_level: u32,
@@ -377,7 +386,7 @@ pub fn parse_text(server: &Server, text: &str) -> AdpCode {
 /// Load and parse a page, using the server's cache.  An entry is used while
 /// the file's mtime and size are unchanged, and the least recently used pages
 /// are dropped when their total size passes `cachesize`.
-pub fn load_page(server: &Server, path: &Path) -> Result<Arc<AdpCode>, Exception> {
+pub fn load_page(server: &Server, path: &Path) -> Result<Arc<Page>, Exception> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Exception::error(format!("could not stat \"{}\": {e}", path.display())))?;
     let mtime = meta
@@ -386,19 +395,17 @@ pub fn load_page(server: &Server, path: &Path) -> Result<Arc<AdpCode>, Exception
         .unwrap_or_default();
     let len = meta.len();
     let key = path.to_string_lossy();
-    if let Some((m, l, code)) = server.adp_pages.get(&key) {
-        if m == mtime && l == len {
-            return Ok(code);
+    if let Some(page) = server.adp_pages.get(&key) {
+        if page.mtime == mtime && page.size == len {
+            return Ok(page);
         }
     }
     let bytes = std::fs::read(path)
         .map_err(|e| Exception::error(format!("could not read \"{}\": {e}", path.display())))?;
     let text = String::from_utf8_lossy(&bytes);
-    let code = Arc::new(parse_text(server, &text));
-    server
-        .adp_pages
-        .set(&key, (mtime, len, Arc::clone(&code)), len as usize);
-    Ok(code)
+    let page = Arc::new(Page::new(mtime, len, parse_text(server, &text)));
+    server.adp_pages.set(&key, Arc::clone(&page), len as usize);
+    Ok(page)
 }
 
 /// Resolve `file` relative to the current frame's directory.
@@ -419,10 +426,43 @@ pub fn resolve(interp: &dyn Interp, file: &str) -> Result<PathBuf, Exception> {
 
 /// Include a file into the current output (`NsAdpInclude`).
 pub fn include(interp: &dyn Interp, file: &str, args: &[String]) -> ScriptResult {
+    include_ttl(interp, file, args, None)
+}
+
+/// `ns_adp_include -nocache`: while the output of a cached page is being
+/// built, leave the include in it to run on every request.
+pub fn include_nocache(interp: &dyn Interp, file: &str, args: &[String]) -> ScriptResult {
+    let st = state(interp)?;
+    if st.borrow().adp.builds.is_empty() {
+        return include(interp, file, args);
+    }
+    // The cached code runs in the directory of the cached page, which need
+    // not be the one of the page that includes this file.
+    let path = resolve(interp, file)?.to_string_lossy().into_owned();
+    let mut words = vec!["ns_adp_include", &path];
+    words.extend(args.iter().map(String::as_str));
+    let script = interp.list_join(&words);
+    let mark = st
+        .borrow_mut()
+        .adp
+        .builds
+        .last_mut()
+        .map(|b| b.add(script))
+        .unwrap_or_default();
+    append(interp, &mark)
+}
+
+/// Include a file, replaying its output for up to `ttl` if there is one.
+pub fn include_ttl(
+    interp: &dyn Interp,
+    file: &str,
+    args: &[String],
+    ttl: Option<Duration>,
+) -> ScriptResult {
     let path = resolve(interp, file)?;
     let st = state(interp)?;
     let server = Arc::clone(&st.borrow().server);
-    let code = load_page(&server, &path)?;
+    let page = load_page(&server, &path)?;
     // TclPro debugging (AdpSource): count nested files once the debugger
     // runs, or start it for a file matching the page's debug pattern.
     let debug_file = {
@@ -456,7 +496,11 @@ pub fn include(interp: &dyn Interp, file: &str, args: &[String]) -> ScriptResult
             }
         }
     }
-    let r = include_code(interp, &code, path, args);
+    let ttl = ttl.filter(|_| !st.borrow().adp.nocache);
+    let r = match ttl {
+        Some(ttl) => include_cached(interp, &st, &page, &path, args, ttl),
+        None => include_code(interp, &page.code, &path, args),
+    };
     let mut s = st.borrow_mut();
     if s.adp.debug_level > 0 {
         s.adp.debug_level -= 1;
@@ -464,17 +508,61 @@ pub fn include(interp: &dyn Interp, file: &str, args: &[String]) -> ScriptResult
     r
 }
 
-fn include_code(
+/// Run the cached output of `page`, building it first if there is none or
+/// it has expired.
+fn include_cached(
     interp: &dyn Interp,
-    code: &AdpCode,
-    path: PathBuf,
+    st: &NsInterpRef,
+    page: &Page,
+    path: &Path,
     args: &[String],
+    ttl: Duration,
 ) -> ScriptResult {
+    let build = match page.lookup(Instant::now()) {
+        Lookup::Hit(code) => return include_code(interp, &code, path, args),
+        Lookup::Build(b) => b,
+    };
+    let embeds = Embeds::new(crate::cmds::misc::rand_u64());
+    st.borrow_mut().adp.builds.push(embeds);
+    let out = capture(st, || include_code(interp, &page.code, path, args));
+    let embeds = st.borrow_mut().adp.builds.pop();
+    let out = out?;
+    let code = Arc::new(embeds.map(|e| e.compile(&out)).unwrap_or_default());
+    let pending = st.borrow().adp.exception;
+    if pending == AdpException::Ok {
+        build.finish(Arc::clone(&code), Instant::now(), ttl);
+        return include_code(interp, &code, path, args);
+    }
+    // ns_adp_break or ns_adp_abort: a cached copy would lose the exception,
+    // so the output is used once and the exception goes on to the caller.
+    drop(build);
+    st.borrow_mut().adp.exception = AdpException::Ok;
+    let r = include_code(interp, &code, path, args);
+    st.borrow_mut().adp.exception = pending;
+    r
+}
+
+/// Run `f` with its output going to a buffer, and return that.
+fn capture(st: &NsInterpRef, f: impl FnOnce() -> ScriptResult) -> ScriptResult {
+    {
+        let mut s = st.borrow_mut();
+        if s.adp.outputs.is_empty() {
+            // No page buffer yet: capture above an empty base.
+            s.adp.outputs.push(String::new());
+        }
+        s.adp.outputs.push(String::new());
+    }
+    let r = f();
+    let out = st.borrow_mut().adp.outputs.pop().unwrap_or_default();
+    r.map(|_| out)
+}
+
+fn include_code(interp: &dyn Interp, code: &AdpCode, path: &Path, args: &[String]) -> ScriptResult {
     let mut argv = vec![path.to_string_lossy().into_owned()];
     argv.extend_from_slice(args);
     let frame = AdpFrame {
         cwd: path.parent().map(Path::to_path_buf).unwrap_or_default(),
-        file: Some(path),
+        file: Some(path.to_path_buf()),
         args: argv,
         line: 0,
         ident: String::new(),
@@ -491,14 +579,10 @@ pub fn eval_capture(
     args: &[String],
 ) -> ScriptResult {
     let st = state(interp)?;
-    st.borrow_mut().adp.outputs.push(String::new());
-    if st.borrow().adp.outputs.len() == 1 {
-        // No page buffer yet: push the capture buffer above an empty base.
-        st.borrow_mut().adp.outputs.insert(0, String::new());
-    }
-    let r = if is_file {
-        include(interp, target, args)
-    } else {
+    capture(&st, || {
+        if is_file {
+            return include(interp, target, args);
+        }
         let server = Arc::clone(&st.borrow().server);
         let code = parse_text(&server, target);
         let mut argv = vec![target.to_owned()];
@@ -520,9 +604,7 @@ pub fn eval_capture(
                 ident: String::new(),
             },
         )
-    };
-    let out = st.borrow_mut().adp.outputs.pop().unwrap_or_default();
-    r.map(|_| out)
+    })
 }
 
 /// Send buffered output to the connection (`NsAdpFlush`).
@@ -627,6 +709,7 @@ pub fn reset(interp: &dyn Interp) -> Result<(), Exception> {
         frames: std::mem::take(&mut s.adp.frames),
         depth: s.adp.depth,
         error_level: s.adp.error_level,
+        builds: std::mem::take(&mut s.adp.builds),
         ..AdpState::for_server(cfg)
     };
     s.adp = fresh;
@@ -699,8 +782,9 @@ fn link_output(interp: &dyn Interp, st: &NsInterpRef) {
 /// Trace key of the `ns_adp_output` link.
 const LINK_KEY: usize = 0x6164_7000;
 
-/// Serve an ADP file for a connection (`Ns_AdpRequest`).
-pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
+/// Serve an ADP file for a connection (`Ns_AdpRequestEx`), replaying its
+/// output for up to `ttl` if there is one.
+pub fn adp_request(conn: &ConnRef, file: &str, ttl: Option<Duration>) -> Status {
     let path = {
         let p = Path::new(file);
         if p.is_absolute() {
@@ -761,7 +845,7 @@ pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
     } else {
         Vec::new()
     };
-    let r = include(&**interp, &start, &args);
+    let r = include_ttl(&**interp, &start, &args, ttl);
     if let Err(e) = &r {
         // In strict mode the block that failed has logged it already.
         if !state(&**interp).is_ok_and(|s| s.borrow().adp.errlogged) {
@@ -782,17 +866,18 @@ pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
     Status::Ok
 }
 
-/// Register ADP processing for `method url` (`ns/server/S/adp` `map`).
-pub fn register_map(server: &Arc<Server>, method: &str, url: &str) {
+/// Register ADP processing for `method url` (`ns/server/S/adp` `map`), with
+/// the pages' output cached for `ttl` if there is one.
+pub fn register_map(server: &Arc<Server>, method: &str, url: &str, ttl: Option<Duration>) {
     register_request(
         server,
         method,
         url,
         RequestEntry {
-            proc_: Arc::new(|conn: &ConnRef| {
+            proc_: Arc::new(move |conn: &ConnRef| {
                 let url = conn.url();
                 let path = crate::fastpath::url_to_file(&conn.server, &url);
-                adp_request(conn, &path.to_string_lossy())
+                adp_request(conn, &path.to_string_lossy(), ttl)
             }),
             desc: "ns:adp".into(),
         },
@@ -808,7 +893,7 @@ pub fn register_file(server: &Arc<Server>, method: &str, url: &str, file: &str, 
         method,
         url,
         RequestEntry {
-            proc_: Arc::new(move |conn: &ConnRef| adp_request(conn, &file)),
+            proc_: Arc::new(move |conn: &ConnRef| adp_request(conn, &file, None)),
             desc: "ns:adpfile".into(),
         },
         ns_core::UrlFlags {
