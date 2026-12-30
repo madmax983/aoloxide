@@ -257,6 +257,8 @@ pub struct GlobalOptions {
     pub runtime: tokio::runtime::Handle,
     /// Log to stderr instead of `serverlog` (foreground/debug mode).
     pub log_stderr: bool,
+    /// Log debug messages whatever the config says (`-d`).
+    pub log_debug: bool,
     /// Capture log output in memory (tests).
     pub log_memory: bool,
 }
@@ -309,7 +311,7 @@ impl Global {
             c.bool_or(PARAMS, "logexpanded", false),
         );
         if !opts.log_memory {
-            let debug = c.bool_or(PARAMS, "debug", false);
+            let debug = opts.log_debug || c.bool_or(PARAMS, "debug", false);
             log.set_filter(LogFilter {
                 notice: c.bool_or(PARAMS, "lognotice", true),
                 debug: debug || c.bool_or(PARAMS, "logdebug", false),

@@ -70,6 +70,8 @@ pub struct NsdOptions {
     pub server: Option<String>,
     /// Log to stderr (`-f`/`-d`).
     pub log_stderr: bool,
+    /// Log debug messages whatever the config says (`-d`).
+    pub log_debug: bool,
     /// Capture the log in memory (tests).
     pub log_memory: bool,
     /// Compiled-in modules.
@@ -88,6 +90,7 @@ impl NsdOptions {
             home: None,
             server: None,
             log_stderr: false,
+            log_debug: false,
             log_memory: false,
             modules: builtin_modules(),
             engine: None,
@@ -384,6 +387,7 @@ impl Nsd {
             engine,
             runtime: runtime.handle().clone(),
             log_stderr: opts.log_stderr,
+            log_debug: opts.log_debug,
             log_memory: opts.log_memory,
         })?;
         let weak: Weak<Global> = Arc::downgrade(&global);

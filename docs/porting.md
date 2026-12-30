@@ -310,6 +310,29 @@ Modules:
     rows of later queries, `resultid` is empty and stored procedures
     fail with exception `NSPD`.  The datasource is the database file; as
     in AOLserver the daemon changes to `/`, so it should be absolute.
+46. **ADP:** The request headers that `detailerror` adds to a logged error
+    have the values of `Cookie`, `Authorization` and `Proxy-Authorization`
+    replaced by `***`.  AOLserver wrote them out, which put passwords and
+    session ids in the server log (and in the page, with `displayerror`).
+47. **ADP:** `cachesize` bounds one cache of parsed pages per server;
+    AOLserver applied it to each interp's cache.  A page larger than the
+    cache is parsed on every request, and its output is not cached.
+48. `connsperthread` is the default for `maxconnections`.  AOLserver 4.5
+    read the older name but no longer used it.
+49. `nsd -d` also logs debug messages, as if `logdebug` were set.  In
+    AOLserver it ran the server in the foreground and left `SIGINT` to a
+    debugger.
+50. **ADP:** The output that `ns_adp_include -cache` keeps is text, plus
+    the `-nocache` includes made while it was built.  AOLserver wrote
+    those includes into the output as `<% ... %>` and parsed all of it
+    again, so any `<%` that a page printed, such as one from a form field,
+    ran as Tcl on the next request.  Also:
+    * a relative `-nocache` file is found from the directory of the page
+      that includes it, not from that of the cached page;
+    * a page that ends with `ns_adp_break` or `ns_adp_abort` is not cached
+      (AOLserver kept the output but lost the exception);
+    * when a page fails in strict mode the error is returned and the next
+      request tries again (AOLserver crashed).
 
 ## Completeness
 
@@ -334,6 +357,7 @@ AOLserver itself:
 | `glob.rs` | an executable `*`/`?` matcher equals the recursive spec; literal and `*` lemmas |
 | `pool.rs` | pool transitions keep `idle ≤ current ≤ max`; enqueue never strands work while there is capacity |
 | `cache.rs` | inserts keep total size ≤ max; eviction removes only LRU entries |
+| `adpcache.rs` | the output cache of an ADP page: at most one thread replaces an expired result, others are served meanwhile and never wait, and a page is locked only while that thread builds, so a failed build cannot leave it locked |
 | `chan.rs` | `ns_chan` ownership: a channel is registered in some interp, held by the server's shared table, or closed, never two of these; `create`/`put` cut only an unshared channel, `get` gives it to exactly one interp |
 | `spool.rs` | request-body read-ahead: `mem + disk = read ≤ len ≤ maxupload`, one sink only (a spooled body buffers nothing, an in-memory request stays under `maxinput`), receives never over-read; chunked bodies spill without losing bytes |
 | `extproto.rs` | the nsext/nspd protocol: for every message nsext sends, the daemon's reply has the number of items nsext reads (on `ok` and on error); the connection returns to `Ready` after exactly one reply, never sends while a reply is outstanding, and stays `Dead` after an I/O or framing error; unanswered messages are never sent; list elements are read only for sizes within `maxElementSize` and a list ends only at `-1`.  nsext tracks the unread items of each reply from `Msg::reply` (the model's table) and drops a connection that falls out of step; the daemon is tested against the same table for every message |

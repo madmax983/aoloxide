@@ -275,6 +275,46 @@ fn nsd_binary_runs_and_stops_on_sigterm() {
 }
 
 #[test]
+fn debug_option_logs_debug_messages() {
+    // The startup file logs one debug message, then stops the server.
+    let run = |flag: &str| {
+        let home = tempfile::tempdir().unwrap();
+        aoloxide::install_home(home.path(), true).unwrap();
+        let lib = home.path().join("servers/s1/modules/tcl");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join("d.tcl"),
+            "ns_log debug {a debug message}\nns_atready ns_shutdown\n",
+        )
+        .unwrap();
+        let cfg = home.path().join("nsd.tcl");
+        std::fs::write(
+            &cfg,
+            format!(
+                "ns_section ns/parameters\nns_param home {}\nns_param shutdowntimeout 5\n\
+                 ns_section ns/servers\nns_param s1 S1\n",
+                home.path().display()
+            ),
+        )
+        .unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nsd"))
+            .args([flag, "-t"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let log = run("-d");
+    assert!(log.contains("Debug: a debug message"), "{log}");
+    let log = run("-f");
+    assert!(
+        log.contains("exiting") && !log.contains("a debug message"),
+        "{log}"
+    );
+}
+
+#[test]
 fn nsssl_serves_https() {
     use std::sync::Arc;
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();

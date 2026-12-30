@@ -33,7 +33,9 @@ set cfgsection "ns/server/[ns_info server]"
 
 set minthreads [ns_config $cfgsection minthreads 0]
 set maxthreads [ns_config $cfgsection maxthreads 10]
-set maxconns [ns_config $cfgsection maxconnections 0]
+# connsperthread is the setting's older name, which AOLserver 4.5 still read
+# but no longer used.
+set maxconns [ns_config $cfgsection maxconnections [ns_config $cfgsection connsperthread 0]]
 set timeout [ns_config $cfgsection threadtimeout 30]
 set spread [ns_config $cfgsection spread 20]
 

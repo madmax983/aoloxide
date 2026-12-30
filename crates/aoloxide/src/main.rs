@@ -84,6 +84,7 @@ fn run() -> Result<()> {
     opts.args.clone_from(&args.rest);
     opts.server.clone_from(&args.server);
     opts.log_stderr = args.foreground;
+    opts.log_debug = args.debug;
     opts.modules = aoloxide::modules();
     if args.check {
         nsd::eval_config(

@@ -170,7 +170,8 @@ ns_section "ns/server/main/adp"
     ns_param displayerror true
 ```
 
-Leave that off in production, because it shows visitors your code.
+Leave that off in production, because it shows visitors your code.  There, set `errorpage` to the
+absolute path of a page with an apology, which runs at the point where the script failed.
 
 **Your own tags.**  Register a tag from a file in `modules/tcl`, and any page can use it:
 
@@ -189,6 +190,32 @@ proc price_tag {attrs} {
 ```html
 <p>Coffee: <price amount="3.5"></p>
 ```
+
+**Keep the output of a slow page.**  `ns_adp_include -cache` runs a page once and replays its output
+for a number of seconds:
+
+`home/servers/main/pages/news.adp`
+
+```html
+<% ns_adp_include -cache 60 headlines.adp %>
+```
+
+`home/servers/main/pages/headlines.adp`
+
+```html
+<p>Built at <%= [ns_fmttime [ns_time] %H:%M:%S] %></p>
+<% ns_adp_include -nocache clock.adp %>
+```
+
+`home/servers/main/pages/clock.adp`
+
+```html
+<p>Now it is <%= [ns_fmttime [ns_time] %H:%M:%S] %></p>
+```
+
+Reload `/news.adp`: only the second time changes, because a `-nocache` include inside a cached page
+runs on every request.  Everyone gets the same copy, whatever arguments, query or cookies they send,
+so never cache a page that shows something private.  Editing the file starts a new copy.
 
 ## 4. Handle requests in Tcl
 
@@ -581,10 +608,9 @@ WantedBy=multi-user.target
 | Option | Runs in | Logs to |
 |---|---|---|
 | `-f` | foreground | standard error |
+| `-d` | foreground | standard error, with debug messages |
 | `-i` | foreground | `home/log/server.log` |
 | none | background | `home/log/server.log` |
-
-`-d` is the same as `-f`.  For debug messages, set `logdebug` in `ns/parameters`.
 
 **Stop it.**  `SIGTERM` finishes the running requests, for up to `shutdowntimeout` seconds (20).
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use encoding_rs::Encoding;
 use ns_core::cache::Cache;
+use ns_core::log::Severity;
 use ns_core::request::HeaderCase;
 use ns_core::urlencode::charset_encoding;
 use ns_core::{Config, UrlFlags, UrlSpace};
@@ -61,8 +62,6 @@ pub struct Charsets {
 pub struct ServerLimits {
     /// Minimum size of error pages (pads for IE "friendly errors").
     pub errorminsize: usize,
-    /// Connections per thread before exit (0 = unlimited).
-    pub connsperthread: u64,
 }
 
 /// Fastpath configuration (`servPtr->fastpath`).
@@ -120,8 +119,6 @@ pub struct AdpConfig {
     pub tracesize: usize,
     /// Debug init proc.
     pub debuginit: String,
-    /// Default mime type.
-    pub defaultmime: Option<String>,
 }
 
 /// A registered ADP tag (`ns_adp_registertag` / `registeradp` /
@@ -287,8 +284,8 @@ pub struct Server {
     pub url2encoding: RwLock<UrlSpace<String>>,
     /// Registered ADP tags.
     pub adp_tags: RwLock<HashMap<String, AdpTag>>,
-    /// Parsed ADP page cache: path → (mtime, len, code).
-    pub adp_pages: Mutex<HashMap<PathBuf, (i64, u64, Arc<crate::adp::AdpCode>)>>,
+    /// Parsed ADP page cache (`cachesize`): path → (mtime, len, code).
+    pub adp_pages: Cache<Arc<crate::adp::Page>>,
     /// Shared `ns_set`s.
     pub shared_sets: Mutex<HashMap<String, SetRef>>,
     next_set: AtomicU64,
@@ -358,7 +355,6 @@ impl Server {
         };
         let limits = ServerLimits {
             errorminsize: c.int_or(&path, "errorminsize", 514).max(0) as usize,
-            connsperthread: c.int_or(&path, "connsperthread", 0).max(0) as u64,
         };
         let home = |parts: &[&str]| global.home_path(parts);
         let tclpath = Config::make_path(Some(name), None, &["tcl"]);
@@ -429,9 +425,9 @@ impl Server {
             cachesize: c.int_or(&ap, "cachesize", 5 * 1024 * 1000).max(0) as usize,
             tracesize: c.int_or(&ap, "tracesize", 40).max(0) as usize,
             debuginit: c.string_or(&ap, "debuginit", "ns_adp_debuginit"),
-            defaultmime: c.get(&ap, "defaultmimetype").map(str::to_owned),
         };
         let nsvbuckets = c.int_or(&tclpath, "nsvbuckets", 8).max(1) as usize;
+        let adp_pages = Cache::new(&format!("nsadp:{name}"), adp.cachesize, None);
         let server = Arc::new(Self {
             name: name.to_owned(),
             global: Arc::clone(global),
@@ -462,7 +458,7 @@ impl Server {
             url2limits: RwLock::new(UrlSpace::new()),
             url2encoding: RwLock::new(UrlSpace::new()),
             adp_tags: RwLock::new(HashMap::new()),
-            adp_pages: Mutex::new(HashMap::new()),
+            adp_pages,
             shared_sets: Mutex::new(HashMap::new()),
             next_set: AtomicU64::new(0),
             nsv: Nsv::new(nsvbuckets),
@@ -501,9 +497,15 @@ impl Server {
             }
         }
         for spec in map("adp") {
-            let (methods, url) = parse_map(&spec);
+            let Some((methods, url, ttl)) = parse_adp_map(&spec) else {
+                self.global.log(
+                    Severity::Error,
+                    &format!("adp[{}]: invalid map: {spec}", self.name),
+                );
+                continue;
+            };
             for m in methods {
-                crate::adp::register_map(self, &m, &url);
+                crate::adp::register_map(self, &m, &url, ttl);
             }
         }
         if let Some(sec) = c.section(&Config::make_path(Some(&self.name), None, &["redirects"])) {
@@ -634,6 +636,25 @@ pub fn parse_map(spec: &str) -> (Vec<String>, String) {
     }
 }
 
+/// Parse an ADP `map` value: a [`parse_map`] value that may end with the
+/// number of seconds to cache each page's output (`RegisterMap`).
+fn parse_adp_map(spec: &str) -> Option<(Vec<String>, String, Option<Duration>)> {
+    let mut words: Vec<&str> = spec.split_whitespace().collect();
+    let ttl = match words.last().map(|w| w.parse::<i64>()) {
+        Some(Ok(secs)) if words.len() > 1 => {
+            words.pop();
+            // A negative time has always passed, like zero.
+            Some(Duration::from_secs(u64::try_from(secs).unwrap_or(0)))
+        }
+        _ => None,
+    };
+    if !(1..=2).contains(&words.len()) {
+        return None;
+    }
+    let (methods, url) = parse_map(&words.join(" "));
+    Some((methods, url, ttl))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +667,25 @@ mod tests {
         );
         assert_eq!(parse_map("/*.adp").0.len(), 3);
         assert_eq!(parse_map("").0.len(), 0);
+    }
+
+    #[test]
+    fn adp_map_specs() {
+        let secs = |n| Some(Duration::from_secs(n));
+        let get = vec!["GET".to_owned()];
+        assert_eq!(parse_adp_map("/a 60").map(|m| m.2), Some(secs(60)));
+        assert_eq!(parse_adp_map("/a -5").map(|m| m.2), Some(secs(0)));
+        assert_eq!(
+            parse_adp_map("/a").map(|m| (m.0.len(), m.2)),
+            Some((3, None))
+        );
+        assert_eq!(
+            parse_adp_map("GET /a"),
+            Some((get.clone(), "/a".into(), None))
+        );
+        assert_eq!(parse_adp_map("GET /a 9"), Some((get, "/a".into(), secs(9))));
+        assert_eq!(parse_adp_map("GET /a x"), None);
+        assert_eq!(parse_adp_map(""), None);
     }
 
     #[test]

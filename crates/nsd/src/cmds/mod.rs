@@ -119,7 +119,8 @@ pub fn time_arg(s: &str) -> Result<std::time::Duration, Exception> {
     if f < 0.0 {
         return Ok(std::time::Duration::ZERO);
     }
-    Ok(std::time::Duration::from_secs_f64(f))
+    std::time::Duration::try_from_secs_f64(f)
+        .map_err(|_| Exception::error(format!("invalid time: {s}")))
 }
 
 #[cfg(test)]
@@ -137,6 +138,7 @@ mod tests {
         assert_eq!(time_arg("1:500000").expect("t").as_millis(), 1500);
         assert_eq!(time_arg("0.25").expect("t").as_millis(), 250);
         assert_eq!(time_arg("-1").expect("t"), std::time::Duration::ZERO);
+        assert!(time_arg("1e300").is_err());
         assert!(subcommand(&argv, &["yes", "no"]).is_ok());
         assert!(io_ok(Err(std::io::Error::other("x"))).is_err());
         assert!(!core_commands().is_empty());

@@ -241,7 +241,7 @@ fn create(server: &Arc<Server>) -> Result<Box<dyn Interp>, Exception> {
             conn: None,
             sets: HashMap::new(),
             next_set: 0,
-            adp: AdpState::default(),
+            adp: AdpState::for_server(&server.adp),
             epoch: 0,
             defer: Vec::new(),
             conn_sets: HashMap::new(),
@@ -347,7 +347,8 @@ pub fn detach_conn(lease: &InterpLease) {
     if let Ok(st) = ns_interp(&**lease) {
         let mut s = st.borrow_mut();
         s.conn = None;
-        s.adp = AdpState::default();
+        let fresh = AdpState::for_server(&s.server.adp);
+        s.adp = fresh;
         let ids: Vec<String> = s.conn_sets.drain().map(|(_, v)| v).collect();
         for id in ids {
             s.sets.remove(&id);
