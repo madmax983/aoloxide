@@ -17,10 +17,10 @@ use ns_script::{Exception, Interp, ScriptResult};
 
 pub use parse::{AdpCode, Block, ParseOpts};
 
-use crate::conn::{ConnRef, Status};
+use crate::conn::{lock_set, ConnRef, Status};
 use crate::interp::{interp_conn, ns_interp, NsInterpRef};
 use crate::op::{register_request, RequestEntry};
-use crate::server::Server;
+use crate::server::{AdpConfig, Server};
 
 /// Pending ADP control exception.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +84,13 @@ pub struct AdpState {
     pub autoabort: bool,
     /// Show errors in the page.
     pub display: bool,
+    /// Log the request with an error (`detailerror`).
+    pub detail: bool,
+    /// Log every block before it runs (`trace`).
+    pub trace: bool,
+    /// Nesting level of the `errorpage` (`errorLevel`): an error inside it
+    /// does not run it again.
+    pub error_level: u32,
     /// Last `ns_adp_eval` result captured into a variable.
     pub depth: usize,
     /// Channel that receives the output instead of the connection
@@ -96,6 +103,24 @@ pub struct AdpState {
     /// Pattern of files to debug, from the `debug` query field
     /// (`debugFile`).
     pub debug_file: Option<String>,
+}
+
+impl AdpState {
+    /// A clean state with the server's configured options (`NsAdpReset`).
+    pub fn for_server(cfg: &AdpConfig) -> Self {
+        Self {
+            bufsize: cfg.bufsize,
+            trim: cfg.trim,
+            gzip: cfg.gzip,
+            expire: cfg.expire,
+            strict: cfg.strict,
+            autoabort: cfg.autoabort,
+            display: cfg.display,
+            detail: cfg.detail,
+            trace: cfg.trace,
+            ..Self::default()
+        }
+    }
 }
 
 const MAX_DEPTH: usize = 256;
@@ -133,13 +158,34 @@ pub fn raise(interp: &dyn Interp, ex: AdpException) -> ScriptResult {
     Err(Exception::error("adp exception raised").error_code("ADP EXCEPTION"))
 }
 
+/// The request line and headers, as `detailerror` adds them to a logged
+/// error.  Credentials are masked, so they never reach the log, the page
+/// or the error page (AOLserver wrote them out).
+fn conn_detail(conn: &ConnRef) -> String {
+    const SECRET: [&str; 3] = ["authorization", "proxy-authorization", "cookie"];
+    let mut s = {
+        let c = conn.conn();
+        format!(
+            "\n    while processing connection #{}:\n        {}",
+            c.id, c.request.line
+        )
+    };
+    for (k, v) in lock_set(&conn.headers()).iter() {
+        let secret = SECRET.iter().any(|n| k.eq_ignore_ascii_case(n));
+        let v = if secret { "***" } else { v.unwrap_or("") };
+        s.push_str(&format!("\n        {k}: {v}"));
+    }
+    s
+}
+
 /// Log an ADP error with file and line (`NsAdpLogError`), optionally
-/// appending it to the output.
+/// appending it to the output, then run the server's `errorpage` with the
+/// message as its argument.
 pub fn log_error(interp: &dyn Interp, e: &Exception) {
     let Ok(st) = state(interp) else {
         return;
     };
-    let (server, file, line, display) = {
+    let (server, file, line, display, detail, error_level) = {
         let s = st.borrow();
         let f = s.adp.frames.last();
         (
@@ -147,6 +193,8 @@ pub fn log_error(interp: &dyn Interp, e: &Exception) {
             f.and_then(|f| f.file.clone()),
             f.map_or(0, |f| f.line),
             s.adp.display,
+            s.adp.detail,
+            s.adp.error_level,
         )
     };
     let mut msg = String::from(e.detail());
@@ -157,13 +205,40 @@ pub fn log_error(interp: &dyn Interp, e: &Exception) {
             f.display()
         ));
     }
-    crate::interp::log_error(&server, interp, &Exception::error(msg.clone()));
+    if detail {
+        if let Some(conn) = crate::interp::try_conn(interp) {
+            msg.push_str(&conn_detail(&conn));
+        }
+    }
+    server.global.log(Severity::Error, &msg);
     if display {
         let _ = append(
             interp,
             &format!("<br><pre>\n{}\n</pre><br>", ns_core::text::quote_html(&msg)),
         );
     }
+    if let (Some(page), 0) = (&server.adp.errorpage, error_level) {
+        st.borrow_mut().adp.error_level += 1;
+        // As in C, an error page that cannot be read is ignored.
+        let _ = include(interp, page, &[msg]);
+        st.borrow_mut().adp.error_level = error_level;
+    }
+}
+
+/// Log a block about to run, cut to `tracesize` bytes (`AdpTrace`).
+fn trace_block(server: &Server, depth: usize, block: &Block) {
+    let (kind, text) = match block {
+        Block::Text(t) => ('T', t),
+        Block::Script(s) => ('S', s),
+    };
+    let mut len = text.len().min(server.adp.tracesize);
+    while !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    server.global.log(
+        Severity::Notice,
+        &format!("adp[{depth}{kind}]: {}", &text[..len]),
+    );
 }
 
 /// Execute parsed code in a new frame (`AdpExec`).
@@ -185,6 +260,13 @@ pub fn exec(interp: &dyn Interp, code: &AdpCode, frame: AdpFrame) -> ScriptResul
         }
         if let Some(f) = st.borrow_mut().adp.frames.last_mut() {
             f.line = *line;
+        }
+        let traced = {
+            let s = st.borrow();
+            s.adp.trace.then(|| (Arc::clone(&s.server), s.adp.depth))
+        };
+        if let Some((server, depth)) = traced {
+            trace_block(&server, depth, block);
         }
         let r = match block {
             Block::Text(t) => append(interp, t),
@@ -292,7 +374,9 @@ pub fn parse_text(server: &Server, text: &str) -> AdpCode {
     parse::parse(text, &tags, parse_opts(server))
 }
 
-/// Load and parse a page, using the server's cache keyed by mtime and size.
+/// Load and parse a page, using the server's cache.  An entry is used while
+/// the file's mtime and size are unchanged, and the least recently used pages
+/// are dropped when their total size passes `cachesize`.
 pub fn load_page(server: &Server, path: &Path) -> Result<Arc<AdpCode>, Exception> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Exception::error(format!("could not stat \"{}\": {e}", path.display())))?;
@@ -301,14 +385,10 @@ pub fn load_page(server: &Server, path: &Path) -> Result<Arc<AdpCode>, Exception
         .map(ns_core::httptime::unix_time)
         .unwrap_or_default();
     let len = meta.len();
-    if let Some((m, l, code)) = server
-        .adp_pages
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(path)
-    {
-        if *m == mtime && *l == len {
-            return Ok(Arc::clone(code));
+    let key = path.to_string_lossy();
+    if let Some((m, l, code)) = server.adp_pages.get(&key) {
+        if m == mtime && l == len {
+            return Ok(code);
         }
     }
     let bytes = std::fs::read(path)
@@ -317,9 +397,7 @@ pub fn load_page(server: &Server, path: &Path) -> Result<Arc<AdpCode>, Exception
     let code = Arc::new(parse_text(server, &text));
     server
         .adp_pages
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(path.to_path_buf(), (mtime, len, Arc::clone(&code)));
+        .set(&key, (mtime, len, Arc::clone(&code)), len as usize);
     Ok(code)
 }
 
@@ -548,14 +626,8 @@ pub fn reset(interp: &dyn Interp) -> Result<(), Exception> {
         outputs,
         frames: std::mem::take(&mut s.adp.frames),
         depth: s.adp.depth,
-        bufsize: cfg.bufsize,
-        trim: cfg.trim,
-        gzip: cfg.gzip,
-        expire: cfg.expire,
-        strict: cfg.strict,
-        autoabort: cfg.autoabort,
-        display: cfg.display,
-        ..AdpState::default()
+        error_level: s.adp.error_level,
+        ..AdpState::for_server(cfg)
     };
     s.adp = fresh;
     Ok(())
@@ -672,17 +744,10 @@ pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
         s.adp = AdpState {
             outputs: vec![String::new()],
             has_conn: true,
-            bufsize: cfg.bufsize,
-            trim: cfg.trim,
-            gzip: cfg.gzip,
-            expire: cfg.expire,
-            strict: cfg.strict,
-            autoabort: cfg.autoabort,
-            display: cfg.display,
             debug_file: (cfg.debug && conn.method() == "GET")
                 .then(|| conn.form().fields.iget("debug").map(str::to_owned))
                 .flatten(),
-            ..AdpState::default()
+            ..AdpState::for_server(cfg)
         };
     }
     let file_s = path.to_string_lossy().into_owned();
@@ -698,7 +763,10 @@ pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
     };
     let r = include(&**interp, &start, &args);
     if let Err(e) = &r {
-        log_error(&**interp, e);
+        // In strict mode the block that failed has logged it already.
+        if !state(&**interp).is_ok_and(|s| s.borrow().adp.errlogged) {
+            log_error(&**interp, e);
+        }
     }
     let ex = ns_interp(&**interp)
         .map(|s| s.borrow().adp.exception)
@@ -709,7 +777,7 @@ pub fn adp_request(conn: &ConnRef, file: &str) -> Status {
         }
     }
     if let Ok(st) = ns_interp(&**interp) {
-        st.borrow_mut().adp = AdpState::default();
+        st.borrow_mut().adp = AdpState::for_server(&server.adp);
     }
     Status::Ok
 }

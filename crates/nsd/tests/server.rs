@@ -175,6 +175,206 @@ fn adp_pages() {
     assert_eq!(srv.get("/err.adp").body, "xy");
 }
 
+/// Write pages into the test server's page root.
+fn write_pages(home: &std::path::Path, pages: &[(&str, &str)]) {
+    for (name, text) in pages {
+        std::fs::write(home.join("servers/s1/pages").join(name), text).unwrap();
+    }
+}
+
+#[test]
+fn adp_errorpage() {
+    let srv = TestServer::start("ns_param errorpage oops.adp", |home| {
+        write_pages(
+            home,
+            &[
+                (
+                    "oops.adp",
+                    "[sorry: <%= [lindex [split [ns_adp_argv 1] \n] 0] %>]",
+                ),
+                ("err.adp", "x<% error one %>y<% error two %>z"),
+                ("outer.adp", "a<% ns_adp_include err.adp %>b"),
+                ("ok.adp", "fine"),
+            ],
+        );
+    });
+    assert_eq!(srv.get("/ok.adp").body, "fine");
+    assert_eq!(srv.get("/err.adp").body, "x[sorry: one]y[sorry: two]z");
+    assert_eq!(srv.get("/outer.adp").body, "ax[sorry: one]y[sorry: two]zb");
+}
+
+#[test]
+fn adp_errorpage_that_fails_does_not_recurse() {
+    let srv = TestServer::start("ns_param errorpage bad.adp", |home| {
+        write_pages(
+            home,
+            &[
+                ("bad.adp", "(<% error inner %>)"),
+                ("err.adp", "x<% error outer %>y"),
+            ],
+        );
+    });
+    assert_eq!(srv.get("/err.adp").body, "x()y");
+    let n = |what: &str| srv.log().iter().filter(|l| l.contains(what)).count();
+    assert_eq!(
+        (n("Error: outer"), n("Error: inner")),
+        (1, 1),
+        "{:?}",
+        srv.log()
+    );
+}
+
+#[test]
+fn adp_errorpage_may_close_the_connection() {
+    // Closing resets the ADP state, but the page is still the error page.
+    let srv = TestServer::start("ns_param errorpage close.adp", |home| {
+        write_pages(
+            home,
+            &[
+                ("close.adp", "sorry<% ns_adp_close %><% error inner %>"),
+                ("err.adp", "x<% error outer %>"),
+                ("ok.adp", "fine"),
+            ],
+        );
+    });
+    assert_eq!(srv.get("/err.adp").body, "xsorry");
+    let n = |what: &str| srv.log().iter().filter(|l| l.contains(what)).count();
+    assert_eq!(n("Error: inner"), 1, "{:?}", srv.log());
+    assert_eq!(srv.get("/ok.adp").body, "fine");
+}
+
+#[test]
+fn adp_errorpage_strict_runs_once() {
+    let srv = TestServer::start(
+        "ns_param errorpage oops.adp\nns_param stricterror true",
+        |home| {
+            write_pages(
+                home,
+                &[
+                    ("oops.adp", "[sorry]"),
+                    ("err.adp", "x<% error one %>y"),
+                    ("outer.adp", "a<% ns_adp_include err.adp %>b"),
+                ],
+            );
+        },
+    );
+    assert_eq!(srv.get("/outer.adp").body, "ax[sorry]");
+    let errors = srv.log().iter().filter(|l| l.contains("Error:")).count();
+    assert_eq!(errors, 1, "{:?}", srv.log());
+}
+
+#[test]
+fn adp_detailerror_logs_the_request_without_credentials() {
+    const REQ: &str = "GET /err.adp?a=1 HTTP/1.0\r\nX-Trace: t1\r\n\
+                       Cookie: sid=hunter2\r\nAuthorization: Basic aHVudGVyMg==\r\n\r\n";
+    let page = |home: &std::path::Path| {
+        write_pages(home, &[("err.adp", "<% error oops %>")]);
+    };
+    let srv = TestServer::start("ns_param displayerror true", page);
+    let shown = srv.raw(REQ);
+    let log = srv.log().join("\n");
+    for text in [&shown, &log] {
+        assert!(text.contains("while processing connection #"), "{text}");
+        assert!(text.contains("GET /err.adp?a=1 HTTP/1.0"), "{text}");
+        assert!(text.contains("X-Trace: t1"), "{text}");
+        assert!(text.contains("Cookie: ***"), "{text}");
+        assert!(text.contains("Authorization: ***"), "{text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("aHVu"),
+            "{text}"
+        );
+    }
+
+    let srv = TestServer::start("ns_param detailerror false", page);
+    srv.raw(REQ);
+    let log = srv.log().join("\n");
+    assert!(log.contains("Error: oops"), "{log}");
+    assert!(!log.contains("while processing connection"), "{log}");
+}
+
+#[test]
+fn adp_trace() {
+    let srv = TestServer::start("ns_param trace true\nns_param tracesize 5", |home| {
+        write_pages(
+            home,
+            &[
+                // The fifth byte is inside the two-byte "\u{e9}".
+                (
+                    "t.adp",
+                    "abcd\u{e9}f<% set x 123456 %><% ns_adp_include in.adp %>",
+                ),
+                ("in.adp", "in"),
+            ],
+        );
+    });
+    srv.get("/t.adp");
+    let log = srv.log();
+    let has = |end: &str| log.iter().any(|l| l.trim_end().ends_with(end));
+    for want in ["adp[1T]: abcd", "adp[1S]:  set", "adp[2T]: in"] {
+        assert!(has(want), "{want}: {log:?}");
+    }
+
+    // Off by default, and switched per page with ns_adp_ctl.
+    let srv = TestServer::start("", |home| {
+        write_pages(
+            home,
+            &[(
+                "t.adp",
+                "one<% ns_adp_puts -nonewline [ns_adp_ctl trace 1][ns_adp_ctl trace][ns_adp_ctl detailerror] %>two",
+            )],
+        );
+    });
+    assert_eq!(srv.get("/t.adp").body, "one011two");
+    let traced = |srv: &TestServer| srv.log().iter().filter(|l| l.contains("adp[")).count();
+    assert_eq!(traced(&srv), 1, "{:?}", srv.log());
+}
+
+#[test]
+fn adp_cachesize_bounds_the_page_cache() {
+    let srv = TestServer::start("ns_param cachesize 250", |home| {
+        let page = |c: &str| c.repeat(100);
+        write_pages(
+            home,
+            &[
+                ("a.adp", &page("a")),
+                ("b.adp", &page("b")),
+                ("c.adp", &page("c")),
+                ("big.adp", &"d".repeat(300)),
+            ],
+        );
+    });
+    let cached = || -> Vec<String> {
+        let server = srv.nsd.server("s1").unwrap();
+        let tail = |p: &String| p.rsplit('/').next().unwrap().to_owned();
+        server.adp_pages.keys(None).iter().map(tail).collect()
+    };
+    srv.get("/a.adp");
+    srv.get("/b.adp");
+    srv.get("/a.adp");
+    assert_eq!(cached(), ["b.adp", "a.adp"]);
+    // Room for two: the least recently used page goes.
+    srv.get("/c.adp");
+    assert_eq!(cached(), ["a.adp", "c.adp"]);
+    // Larger than the cache: served, not kept.
+    assert_eq!(srv.get("/big.adp").body.len(), 300);
+    assert_eq!(cached(), ["a.adp", "c.adp"]);
+    assert_eq!(srv.get("/b.adp").body, "b".repeat(100));
+}
+
+#[test]
+fn connsperthread_is_the_default_for_maxconnections() {
+    let maxconns = |extra: &str| {
+        let srv = TestServer::start(&format!("ns_section ns/server/s1\n{extra}"), |_| {});
+        srv.nsd.global.pools.default_pool().config().maxconns
+    };
+    assert_eq!(maxconns(""), 0);
+    assert_eq!(maxconns("ns_param connsperthread 7"), 7);
+    assert_eq!(
+        maxconns("ns_param connsperthread 7\nns_param maxconnections 9"),
+        9
+    );
+}
+
 #[test]
 fn keepalive_and_pipelining() {
     let srv = TestServer::start("", |home| {

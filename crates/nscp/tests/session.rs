@@ -110,7 +110,7 @@ fn admin() -> String {
 #[test]
 fn exit_says_goodbye_and_checks_args() {
     let srv = boot(&[&admin()]);
-    let out = srv.session(b"admin\nsecret\nexit 1\nexpr {1 + 2}\nexit\nexpr 99\n");
+    let out = srv.session(b"admin\nsecret\nexit 1\nexpr {1 + 2}\nexit\nstring repeat no 4\n");
     assert!(
         out.contains("wrong # args: should be \"exit\"\r\n"),
         "{out}"
@@ -118,7 +118,8 @@ fn exit_says_goodbye_and_checks_args() {
     // The session continued after the failed exit.
     assert!(out.contains("3\r\n"), "{out}");
     assert!(out.ends_with("\nGoodbye!\r\n"), "{out}");
-    assert!(!out.contains("99"), "{out}");
+    // Not a number: the banner has a path and a pid, which can hold any digits.
+    assert!(!out.contains("nononono"), "{out}");
 }
 
 #[test]

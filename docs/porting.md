@@ -310,6 +310,18 @@ Modules:
     rows of later queries, `resultid` is empty and stored procedures
     fail with exception `NSPD`.  The datasource is the database file; as
     in AOLserver the daemon changes to `/`, so it should be absolute.
+46. **ADP:** The request headers that `detailerror` adds to a logged error
+    have the values of `Cookie`, `Authorization` and `Proxy-Authorization`
+    replaced by `***`.  AOLserver wrote them out, which put passwords and
+    session ids in the server log (and in the page, with `displayerror`).
+47. **ADP:** `cachesize` bounds one cache of parsed pages per server;
+    AOLserver applied it to each interp's cache.  A page larger than the
+    cache is parsed on every request.
+48. `connsperthread` is the default for `maxconnections`.  AOLserver 4.5
+    read the older name but no longer used it.
+49. `nsd -d` also logs debug messages, as if `logdebug` were set.  In
+    AOLserver it ran the server in the foreground and left `SIGINT` to a
+    debugger.
 
 ## Completeness
 

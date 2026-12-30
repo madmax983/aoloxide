@@ -45,9 +45,8 @@ and HTTPS, and shows how to run it in production.
 | Background work | scheduled procs, threads, job queues, sockets, worker processes |
 | Modules | `nssock` (HTTP), `nsssl` (TLS), `nslog` (access log), `nsperm` (passwords), `nscgi`, `nsdb` (SQLite), `nsext` (database daemons), `nsproxy` (worker processes), `nscp` (control port), `nszlib` (gzip) |
 
-Every module and `ns_*` command of AOLserver 4.5 is ported.  C modules do not load, SQLite is the only
-built-in database driver, and a few settings are
-[accepted but not used yet](docs/configuration.md#accepted-but-not-used-yet).
+Every module and `ns_*` command of AOLserver 4.5 is ported.  C modules do not load, and SQLite is
+the only built-in database driver.
 [porting.md](docs/porting.md) lists every deliberate difference.
 
 ## How it works

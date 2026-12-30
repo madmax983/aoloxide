@@ -61,8 +61,6 @@ pub struct Charsets {
 pub struct ServerLimits {
     /// Minimum size of error pages (pads for IE "friendly errors").
     pub errorminsize: usize,
-    /// Connections per thread before exit (0 = unlimited).
-    pub connsperthread: u64,
 }
 
 /// Fastpath configuration (`servPtr->fastpath`).
@@ -120,8 +118,6 @@ pub struct AdpConfig {
     pub tracesize: usize,
     /// Debug init proc.
     pub debuginit: String,
-    /// Default mime type.
-    pub defaultmime: Option<String>,
 }
 
 /// A registered ADP tag (`ns_adp_registertag` / `registeradp` /
@@ -287,8 +283,8 @@ pub struct Server {
     pub url2encoding: RwLock<UrlSpace<String>>,
     /// Registered ADP tags.
     pub adp_tags: RwLock<HashMap<String, AdpTag>>,
-    /// Parsed ADP page cache: path → (mtime, len, code).
-    pub adp_pages: Mutex<HashMap<PathBuf, (i64, u64, Arc<crate::adp::AdpCode>)>>,
+    /// Parsed ADP page cache (`cachesize`): path → (mtime, len, code).
+    pub adp_pages: Cache<(i64, u64, Arc<crate::adp::AdpCode>)>,
     /// Shared `ns_set`s.
     pub shared_sets: Mutex<HashMap<String, SetRef>>,
     next_set: AtomicU64,
@@ -358,7 +354,6 @@ impl Server {
         };
         let limits = ServerLimits {
             errorminsize: c.int_or(&path, "errorminsize", 514).max(0) as usize,
-            connsperthread: c.int_or(&path, "connsperthread", 0).max(0) as u64,
         };
         let home = |parts: &[&str]| global.home_path(parts);
         let tclpath = Config::make_path(Some(name), None, &["tcl"]);
@@ -429,9 +424,9 @@ impl Server {
             cachesize: c.int_or(&ap, "cachesize", 5 * 1024 * 1000).max(0) as usize,
             tracesize: c.int_or(&ap, "tracesize", 40).max(0) as usize,
             debuginit: c.string_or(&ap, "debuginit", "ns_adp_debuginit"),
-            defaultmime: c.get(&ap, "defaultmimetype").map(str::to_owned),
         };
         let nsvbuckets = c.int_or(&tclpath, "nsvbuckets", 8).max(1) as usize;
+        let adp_pages = Cache::new(&format!("nsadp:{name}"), adp.cachesize, None);
         let server = Arc::new(Self {
             name: name.to_owned(),
             global: Arc::clone(global),
@@ -462,7 +457,7 @@ impl Server {
             url2limits: RwLock::new(UrlSpace::new()),
             url2encoding: RwLock::new(UrlSpace::new()),
             adp_tags: RwLock::new(HashMap::new()),
-            adp_pages: Mutex::new(HashMap::new()),
+            adp_pages,
             shared_sets: Mutex::new(HashMap::new()),
             next_set: AtomicU64::new(0),
             nsv: Nsv::new(nsvbuckets),

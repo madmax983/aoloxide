@@ -190,10 +190,12 @@ fn ns_adp_ctl(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     }
     let slot: Option<&mut bool> = match opt {
         "autoabort" => Some(&mut a.autoabort),
+        "detailerror" => Some(&mut a.detail),
         "displayerror" => Some(&mut a.display),
         "expire" => Some(&mut a.expire),
         "gzip" => Some(&mut a.gzip),
         "stricterror" => Some(&mut a.strict),
+        "trace" => Some(&mut a.trace),
         "trimspace" => Some(&mut a.trim),
         "stream" => Some(&mut a.stream),
         _ => None,
@@ -352,20 +354,19 @@ fn register(interp: &dyn Interp, argv: &[String], kind: &str) -> ScriptResult {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(name.clone(), AdpTag { name, endtag, kind });
-    srv.adp_pages
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    srv.adp_pages.flush(None);
     Ok(String::new())
 }
 
 fn ns_adp_stats(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     check_args(argv, 1, 1, 1, "")?;
     let srv = server(interp)?;
-    let pages = srv.adp_pages.lock().unwrap_or_else(PoisonError::into_inner);
     let mut out = Vec::new();
-    for (path, (mtime, size, code)) in pages.iter() {
-        out.push(path.to_string_lossy().into_owned());
+    for path in srv.adp_pages.keys(None) {
+        let Some((mtime, size, code)) = srv.adp_pages.get(&path) else {
+            continue;
+        };
+        out.push(path);
         out.push(interp.list_from(&[
             "mtime".into(),
             mtime.to_string(),

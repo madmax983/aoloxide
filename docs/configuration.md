@@ -69,7 +69,7 @@ that of a file without one.
 | `minthreads` | `0` | Connection threads to keep. |
 | `maxthreads` | `10` | Connection threads at most. |
 | `threadtimeout` | `30` | How long an extra thread stays idle before it exits. |
-| `maxconnections` | `0` | Requests a thread serves before it is replaced; 0 is no limit. |
+| `maxconnections` | `connsperthread`, or `0` | Requests a thread serves before it is replaced; 0 is no limit. |
 | `realm` | `S` | The realm in password prompts. |
 | `enabletclpages` | `false` | Run `*.tcl` files under the page root as pages. |
 | `gzip` | `true` | Allow compression for responses that ask for it. |
@@ -111,10 +111,15 @@ two names.
 |---|---|---|
 | `map` | none | Can repeat.  URLs to run as pages, such as `/*.adp`. |
 | `displayerror` | `false` | Show script errors in the page. |
+| `detailerror` | `true` | Log the request line and headers with an error.  Cookies and passwords are masked. |
+| `errorpage` | none | A page to run, inside the page that failed, after each script error.  Its first argument is the error message.  Use an absolute path: a relative one starts at the directory of the page that failed. |
 | `stricterror` | `false` | Stop the page at the first error. |
 | `startpage` | none | A page to run in place of every page.  Its first argument is the path of the page asked for, for it to include. |
 | `gzip` | `false` | Compress pages.  Needs `nszlib`. |
 | `bufsize` | `1024000` | Output held before it is sent. |
+| `cachesize` | `5120000` | Parsed pages to keep, by the size of their files; 0 is no limit. |
+| `trace` | `false` | Log every block of a page before it runs. |
+| `tracesize` | `40` | How much of each block to log. |
 | `trimspace` | `false` | Trim white space at the start of text blocks. |
 | `singlescript` | `false` | Turn the whole page into one script. |
 | `enableexpire` | `false` | Send `Expires: now`. |
@@ -269,10 +274,6 @@ Call these from a file in `home/servers/S/modules/tcl`.
 `ns_limits register <name> <server> <method> <url>` applies them to part of a site, and
 `ns_pools register` does the same for a thread pool.  The name `default` covers everything else.
 
-## Accepted but not used yet
+## Accepted but not used
 
-These AOLserver settings do nothing in aoloxide today:
-
-- in `ns/server/S/adp`: `errorpage`, `detailerror`, `cachesize`, `defaultmimetype`, `trace` and `tracesize`
-- in `ns/server/S`: `connsperthread`; use `maxconnections`
-- in a socket driver: `maxheader`, which AOLserver 4.5 did not use either; use `maxinput`
+A socket driver reads `maxheader` and does nothing with it, as in AOLserver 4.5.  Use `maxinput`.

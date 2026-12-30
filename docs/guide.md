@@ -170,7 +170,8 @@ ns_section "ns/server/main/adp"
     ns_param displayerror true
 ```
 
-Leave that off in production, because it shows visitors your code.
+Leave that off in production, because it shows visitors your code.  There, set `errorpage` to the
+absolute path of a page with an apology, which runs at the point where the script failed.
 
 **Your own tags.**  Register a tag from a file in `modules/tcl`, and any page can use it:
 
@@ -581,10 +582,9 @@ WantedBy=multi-user.target
 | Option | Runs in | Logs to |
 |---|---|---|
 | `-f` | foreground | standard error |
+| `-d` | foreground | standard error, with debug messages |
 | `-i` | foreground | `home/log/server.log` |
 | none | background | `home/log/server.log` |
-
-`-d` is the same as `-f`.  For debug messages, set `logdebug` in `ns/parameters`.
 
 **Stop it.**  `SIGTERM` finishes the running requests, for up to `shutdowntimeout` seconds (20).
 
