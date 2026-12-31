@@ -153,6 +153,56 @@ fn nsperm_basic_auth() {
 }
 
 #[test]
+fn nsperm_get_rule_covers_other_methods() {
+    let srv = boot("ns_param nsperm nsperm.so", "", |h| {
+        let dir = h.join("servers/s1/modules/nsperm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pass = ns_core::crypt::crypt("pw", "ab");
+        // `""` is the anonymous user.
+        std::fs::write(
+            dir.join("passwd"),
+            format!("admin:{pass}:::::\n\"\"::::::\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("group"), "staff:::admin\n").unwrap();
+        std::fs::write(
+            dir.join("perms"),
+            "allowgroup inherit GET /private staff\ndenyuser inherit POST /private/hook nobody\n",
+        )
+        .unwrap();
+        let p = h.join("servers/s1/pages/private");
+        std::fs::create_dir_all(p.join("hook")).unwrap();
+        std::fs::write(p.join("s.txt"), "secret").unwrap();
+        std::fs::write(p.join("p.adp"), "secret").unwrap();
+        std::fs::write(p.join("hook/h.txt"), "hooked").unwrap();
+        std::fs::write(h.join("servers/s1/pages/open.txt"), "open").unwrap();
+    });
+    let good = ns_core::text::htuu_encode(b"admin:pw");
+    let send = |method: &str, url: &str, auth: &str| {
+        request(
+            srv.port,
+            &format!("{method} {url} HTTP/1.0\r\n{auth}Content-Length: 0\r\n\r\n"),
+        )
+    };
+    let auth = format!("Authorization: Basic {good}\r\n");
+    for url in ["/private/s.txt", "/private/p.adp"] {
+        for method in ["GET", "HEAD", "POST"] {
+            let r = send(method, url, "");
+            assert_eq!(status(&r), 401, "{method} {url}: {r}");
+            assert!(!r.contains("secret"), "{method} {url}: {r}");
+            let r = send(method, url, &auth);
+            assert_eq!(status(&r), 200, "{method} {url}: {r}");
+        }
+    }
+    assert_eq!(status(&send("PUT", "/private/s.txt", "")), 401);
+    // The method's own rule can open what the GET rule closes.
+    assert_eq!(status(&send("GET", "/private/hook/h.txt", "")), 401);
+    let r = send("POST", "/private/hook/h.txt", "");
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(status(&send("POST", "/open.txt", "")), 200);
+}
+
+#[test]
 fn nscgi_runs_scripts() {
     use std::os::unix::fs::PermissionsExt;
     let cgi_dir = tempfile::tempdir().unwrap();

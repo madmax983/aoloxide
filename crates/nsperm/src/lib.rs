@@ -6,11 +6,15 @@
 //! hook.  The bundled Tcl library (`init.tcl`) loads `passwd`, `group`,
 //! `hosts.allow`, `hosts.deny` and `perms` from
 //! `servers/S/modules/nsperm/` at startup via the `ns_perm` command.
+//!
+//! Unlike AOLserver, a `GET` rule also covers the other methods; see
+//! [`Perms::authorize`].
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use ns_core::urlspace::url_segments;
 use ns_core::{UrlFlags, UrlSpace};
 use ns_script::{command, Exception};
 use nsd::op::{set_authorize_proc, AuthRequest};
@@ -69,6 +73,13 @@ pub struct Perm {
     pub deny_group: HashSet<String>,
 }
 
+impl Perm {
+    /// Whether this rule is for the URL of `other` or for one beneath it.
+    fn is_within(&self, other: &Self) -> bool {
+        url_segments(&self.base_url).starts_with(&url_segments(&other.base_url))
+    }
+}
+
 /// Per-server permission state.
 #[derive(Debug, Default)]
 pub struct Perms {
@@ -118,6 +129,11 @@ impl Perms {
     }
 
     /// Decide access for a request (`AuthProc`).
+    ///
+    /// AOLserver consults only the rule of the request's method, so a page
+    /// protected for `GET` was open to `HEAD` and `POST`.  Here the `GET`
+    /// rule must admit the caller too, unless the method has its own rule
+    /// for the same URL or one beneath it (`verus/perm.rs`).
     pub fn authorize(
         &self,
         method: &str,
@@ -128,9 +144,20 @@ impl Perms {
     ) -> Status {
         let user = user.unwrap_or("");
         let pass = pass.unwrap_or("");
-        let Some(perm) = self.perms.get(method, url) else {
-            return Status::Ok;
-        };
+        let own = self.perms.get(method, url);
+        let get = self
+            .perms
+            .get("GET", url)
+            .filter(|get| !own.is_some_and(|own| own.is_within(get)));
+        own.into_iter()
+            .chain(get)
+            .map(|perm| self.check(perm, user, pass, peer))
+            .find(|status| *status != Status::Ok)
+            .unwrap_or(Status::Ok)
+    }
+
+    /// Decide whether one rule admits the caller.
+    fn check(&self, perm: &Perm, user: &str, pass: &str, peer: &str) -> Status {
         let Some(u) = self.users.get(user) else {
             return Status::Unauthorized;
         };
@@ -371,6 +398,7 @@ pub fn init(ctx: &ModuleContext<'_>) -> Result<(), NsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn sv(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
@@ -460,6 +488,122 @@ mod tests {
             p.authorize("GET", "/g", Some("alice"), Some("secret"), ""),
             Status::Forbidden
         );
+    }
+
+    #[test]
+    fn get_rule_covers_methods_without_a_rule() {
+        let mut p = setup();
+        p.allow_deny("GET", "/admin", "admins", true, false, false);
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "ANY"] {
+            assert_eq!(
+                p.authorize(method, "/admin/x", None, None, ""),
+                Status::Unauthorized,
+                "{method}"
+            );
+            assert_eq!(
+                p.authorize(method, "/admin/x", Some("alice"), Some("secret"), ""),
+                Status::Ok,
+                "{method}"
+            );
+            assert_eq!(
+                p.authorize(method, "/administer", None, None, ""),
+                Status::Ok
+            );
+        }
+        // Only `GET` rules cover other methods.
+        p.allow_deny("POST", "/form", "admins", true, false, false);
+        assert_eq!(p.authorize("GET", "/form", None, None, ""), Status::Ok);
+        assert_eq!(p.authorize("HEAD", "/form", None, None, ""), Status::Ok);
+    }
+
+    #[test]
+    fn own_rule_replaces_a_get_rule_at_or_above_it() {
+        let mut p = setup();
+        p.allow_deny("GET", "/a", "admins", true, false, false);
+        p.allow_deny("POST", "/a", "bob", true, true, false);
+        p.allow_deny("PUT", "/a/hook", "bob", true, true, false);
+        assert_eq!(
+            p.authorize("POST", "/a/x", Some("bob"), None, ""),
+            Status::Ok
+        );
+        assert_eq!(
+            p.authorize("PUT", "/a/hook", Some("bob"), None, ""),
+            Status::Ok
+        );
+        assert_eq!(
+            p.authorize("PUT", "/a/x", Some("bob"), None, ""),
+            Status::Unauthorized
+        );
+    }
+
+    #[test]
+    fn deeper_get_rule_still_applies() {
+        let mut p = setup();
+        p.allow_deny("POST", "/a", "bob", true, true, false);
+        p.allow_deny("GET", "/a/secret", "admins", true, false, false);
+        p.allow_deny("GET", "/a/open", "", true, true, false);
+        assert_eq!(
+            p.authorize("POST", "/a/x", Some("bob"), None, ""),
+            Status::Ok
+        );
+        assert_eq!(
+            p.authorize("POST", "/a/secret", Some("bob"), None, ""),
+            Status::Unauthorized
+        );
+        // A looser GET rule never opens what the POST rule closes.
+        assert_eq!(p.authorize("GET", "/a/open", None, None, ""), Status::Ok);
+        assert_eq!(
+            p.authorize("POST", "/a/open", None, None, ""),
+            Status::Unauthorized
+        );
+    }
+
+    #[test]
+    fn get_rule_for_a_pattern_covers_other_methods() {
+        let mut p = setup();
+        p.allow_deny("GET", "/r/*.adp", "admins", true, false, false);
+        assert_eq!(
+            p.authorize("POST", "/r/x.adp", None, None, ""),
+            Status::Unauthorized
+        );
+        assert_eq!(p.authorize("POST", "/r/x.txt", None, None, ""), Status::Ok);
+    }
+
+    proptest! {
+        /// The model in `verus/perm.rs`, against random rules.
+        #[test]
+        fn matches_the_model(
+            rules in proptest::collection::vec(
+                (0..2_usize, 0..5_usize, any::<bool>(), any::<bool>()), 0..6),
+            url in 0..5_usize,
+        ) {
+            const URLS: [&str; 5] = ["/", "/a", "/a/b", "/a/b/c", "/d"];
+            const METHODS: [&str; 2] = ["GET", "POST"];
+            let mut p = setup();
+            for (method, at, bob, noinherit) in rules {
+                let who = if bob { "bob" } else { "alice" };
+                p.allow_deny(METHODS[method], URLS[at], who, true, true, noinherit);
+            }
+            let rule = |method: &str| {
+                p.perms.get(method, URLS[url]).map(|r| {
+                    (r.base_url.clone(), r.allow_user.contains("bob"))
+                })
+            };
+            let (own, get) = (rule("POST"), rule("GET"));
+            let within = |path: &str, base: &str| {
+                base == "/" || path == base || path.starts_with(&format!("{base}/"))
+            };
+            let aolserver = own.as_ref().is_none_or(|r| r.1);
+            let want = aolserver
+                && get.as_ref().is_none_or(|g| {
+                    g.1 || own.as_ref().is_some_and(|o| within(&o.0, &g.0))
+                });
+            let ok = |method: &str| {
+                p.authorize(method, URLS[url], Some("bob"), None, "") == Status::Ok
+            };
+            prop_assert_eq!(ok("POST"), want);
+            prop_assert_eq!(ok("GET"), get.is_none_or(|g| g.1));
+        }
     }
 
     #[test]
