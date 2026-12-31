@@ -41,9 +41,10 @@ impl AdpCode {
 }
 
 /// Options affecting parsing.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParseOpts {
-    /// Drop all scripts (`ADP_SAFE`).
+    /// Drop the scripts written in the page (`ADP_SAFE`).  Registered tags,
+    /// which are the server's own code, still run.
     pub safe: bool,
     /// Combine everything into one script (`ADP_SINGLE`).
     pub single: bool,
@@ -78,7 +79,19 @@ pub fn tcl_quote(s: &str) -> String {
     let needs = s.chars().any(|c| {
         matches!(
             c,
-            ' ' | '\t' | '\n' | '\r' | '{' | '}' | '[' | ']' | '$' | '"' | ';' | '\\'
+            ' ' | '\t'
+                | '\n'
+                | '\r'
+                | '\x0b'
+                | '\x0c'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '$'
+                | '"'
+                | ';'
+                | '\\'
         )
     }) || s.starts_with('#');
     if !needs {
@@ -104,7 +117,8 @@ pub fn tcl_quote(s: &str) -> String {
             _ => {}
         }
     }
-    if balanced && depth == 0 && !s.ends_with('\\') {
+    // Tcl replaces a backslash-newline even inside braces.
+    if balanced && depth == 0 && !s.ends_with('\\') && !s.contains("\\\n") {
         return format!("{{{s}}}");
     }
     let mut out = String::with_capacity(s.len() * 2);
@@ -117,6 +131,8 @@ pub fn tcl_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
             c => out.push(c),
         }
     }
@@ -586,5 +602,8 @@ mod tests {
         assert_eq!(tcl_quote("a b"), "{a b}");
         assert_eq!(tcl_quote("a}b"), "a\\}b");
         assert_eq!(tcl_quote("#x"), "{#x}");
+        assert_eq!(tcl_quote("a\\\n b"), "a\\\\\\n\\ b");
+        assert_eq!(tcl_quote("a\x0cb"), "{a\x0cb}");
+        assert_eq!(tcl_quote("}\x0b\x0c"), "\\}\\v\\f");
     }
 }

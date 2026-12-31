@@ -121,7 +121,8 @@ two names.
 | `trace` | `false` | Log every block of a page before it runs. |
 | `tracesize` | `40` | How much of each block to log. |
 | `trimspace` | `false` | Trim white space at the start of text blocks. |
-| `singlescript` | `false` | Turn the whole page into one script. |
+| `singlescript` | `false` | Turn the whole page into one script, so that a loop can open in one `<% %>` block and close in another.  A page can switch it for the files it includes with `ns_adp_ctl singlescript`. |
+| `safeeval` | `false` | Drop the scripts written in pages.  Registered tags still run.  A page can switch it for the files it includes with `ns_adp_ctl safe`. |
 | `enableexpire` | `false` | Send `Expires: now`. |
 | `autoabort` | `true` | Stop the page when the client has gone. |
 

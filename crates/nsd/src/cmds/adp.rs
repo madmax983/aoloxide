@@ -5,7 +5,7 @@ use std::sync::PoisonError;
 use ns_script::{wrong_args, Command, Exception, Interp, ScriptResult};
 
 use super::{bool_str, check_args, cmd, int_arg, server, time_arg};
-use crate::adp::{self, AdpException};
+use crate::adp::{self, AdpException, ParseOpts};
 use crate::interp::ns_interp;
 use crate::server::{AdpTag, AdpTagKind};
 
@@ -29,9 +29,9 @@ pub fn commands() -> Vec<(&'static str, Command)> {
         ("ns_adp_debug", cmd(ns_adp_debug)),
         ("ns_adp_dir", cmd(ns_adp_dir)),
         ("ns_adp_dump", cmd(ns_adp_dump)),
-        ("ns_adp_eval", cmd(|i, a| eval_cmd(i, a, false))),
-        ("ns_adp_safeeval", cmd(|i, a| eval_cmd(i, a, false))),
-        ("ns_adp_parse", cmd(ns_adp_parse)),
+        ("ns_adp_eval", cmd(eval_cmd)),
+        ("ns_adp_safeeval", cmd(ns_adp_safeeval)),
+        ("ns_adp_parse", cmd(eval_cmd)),
         ("ns_adp_exception", cmd(ns_adp_exception)),
         ("ns_adp_flush", cmd(|i, a| flush(i, a))),
         ("ns_adp_ident", cmd(ns_adp_ident)),
@@ -195,6 +195,8 @@ fn ns_adp_ctl(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
         "expire" => Some(&mut a.expire),
         "gzip" => Some(&mut a.gzip),
         "nocache" => Some(&mut a.nocache),
+        "safe" => Some(&mut a.opts.safe),
+        "singlescript" => Some(&mut a.opts.single),
         "stricterror" => Some(&mut a.strict),
         "trace" => Some(&mut a.trace),
         "trimspace" => Some(&mut a.trim),
@@ -248,12 +250,15 @@ fn ns_adp_dump(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     Ok(s.adp.outputs.last().cloned().unwrap_or_default())
 }
 
-fn eval_cmd(interp: &dyn Interp, argv: &[String], file: bool) -> ScriptResult {
+/// `ns_adp_parse ?-file|-string? ?-safe? page ?args ...?` and `ns_adp_eval`.
+fn eval_cmd(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
     let mut i = 1;
-    let mut file = file;
+    let mut file = false;
+    let mut opts = ParseOpts::default();
     while i < argv.len() && argv[i].starts_with('-') {
         match argv[i].as_str() {
-            "-safe" | "-string" => {}
+            "-string" => {}
+            "-safe" => opts.safe = true,
             "-file" => file = true,
             _ => break,
         }
@@ -262,11 +267,18 @@ fn eval_cmd(interp: &dyn Interp, argv: &[String], file: bool) -> ScriptResult {
     let target = argv
         .get(i)
         .ok_or_else(|| wrong_args(argv, 1, "?-safe? page ?args ...?"))?;
-    adp::eval_capture(interp, target, file, &argv[i + 1..])
+    adp::eval_capture(interp, target, file, &argv[i + 1..], opts)
 }
 
-fn ns_adp_parse(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
-    eval_cmd(interp, argv, false)
+/// `ns_adp_safeeval page ?args ...?`.  The page may be untrusted text, so it
+/// is never taken as an option.
+fn ns_adp_safeeval(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
+    check_args(argv, 2, usize::MAX, 1, "page ?args ...?")?;
+    let opts = ParseOpts {
+        safe: true,
+        single: false,
+    };
+    adp::eval_capture(interp, &argv[1], false, &argv[2..], opts)
 }
 
 fn ns_adp_exception(interp: &dyn Interp, argv: &[String]) -> ScriptResult {
