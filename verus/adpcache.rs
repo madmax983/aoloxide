@@ -9,7 +9,9 @@
 //!   exactly while it does, so a build that fails cannot leave it locked;
 //! * a lookup never waits: it is served or it builds, and once a result
 //!   exists there is always one to serve;
-//! * a fresh result is always served.
+//! * a fresh result is always served;
+//! * a request is only given code that was parsed with the options it asked
+//!   for, so a safe include never runs scripts parsed for another one.
 
 use vstd::prelude::*;
 
@@ -133,6 +135,43 @@ pub proof fn failure_can_be_retried(p: Page)
         outcome(p, false) == Lookup::Replace,
     ensures
         outcome(end_replace(lookup(p, false), false), false) == Lookup::Replace,
+{
+}
+
+/// What a parsed file is valid for: the file's version (mtime and size) and
+/// the `ParseOpts` it was parsed with.
+pub struct Parsed {
+    pub version: int,
+    pub safe: bool,
+    pub single: bool,
+}
+
+/// `Page::is_current`.
+pub open spec fn is_current(p: Parsed, want: Parsed) -> bool {
+    p.version == want.version && p.safe == want.safe && p.single == want.single
+}
+
+/// `load_page`: the cached page if it is current, otherwise the file parsed
+/// again, which replaces it (and its cached output).
+pub open spec fn load(cached: Option<Parsed>, want: Parsed) -> Parsed {
+    match cached {
+        Some(p) if is_current(p, want) => p,
+        _ => want,
+    }
+}
+
+pub proof fn code_matches_the_request(cached: Option<Parsed>, want: Parsed)
+    ensures
+        load(cached, want) == want,
+{
+}
+
+/// Whatever was loaded before, a safe request gets safely parsed code.
+pub proof fn safe_never_gets_scripts(cached: Option<Parsed>, before: Parsed, want: Parsed)
+    requires
+        want.safe,
+    ensures
+        load(Some(load(cached, before)), want).safe,
 {
 }
 

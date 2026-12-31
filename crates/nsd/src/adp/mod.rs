@@ -94,6 +94,9 @@ pub struct AdpState {
     pub trace: bool,
     /// Run `-cache` includes without the cache (`ns_adp_ctl nocache`).
     pub nocache: bool,
+    /// How included files are parsed (`ns_adp_ctl safe` and
+    /// `singlescript`).
+    pub opts: ParseOpts,
     /// Pages whose cached output is being built, innermost last
     /// (`refresh` counts them).
     pub builds: Vec<Embeds>,
@@ -127,6 +130,10 @@ impl AdpState {
             display: cfg.display,
             detail: cfg.detail,
             trace: cfg.trace,
+            opts: ParseOpts {
+                safe: cfg.safe,
+                single: cfg.single,
+            },
             ..Self::default()
         }
     }
@@ -366,27 +373,20 @@ fn debug_file_name(level: i32, nscript: usize) -> PathBuf {
 /// `P_tmpdir`, where `AdpDebug` writes its files.
 const DEBUG_TMPDIR: &str = "/tmp";
 
-/// Parse options for a server.
-pub fn parse_opts(server: &Server) -> ParseOpts {
-    ParseOpts {
-        safe: server.adp.safe,
-        single: server.adp.single,
-    }
-}
-
 /// Parse `text` with the server's registered tags.
-pub fn parse_text(server: &Server, text: &str) -> AdpCode {
+pub fn parse_text(server: &Server, text: &str, opts: ParseOpts) -> AdpCode {
     let tags = server
         .adp_tags
         .read()
         .unwrap_or_else(PoisonError::into_inner);
-    parse::parse(text, &tags, parse_opts(server))
+    parse::parse(text, &tags, opts)
 }
 
 /// Load and parse a page, using the server's cache.  An entry is used while
-/// the file's mtime and size are unchanged, and the least recently used pages
+/// the file's mtime and size are unchanged and it was parsed with the same
+/// options (so a safe include never gets scripts), and the least recently used pages
 /// are dropped when their total size passes `cachesize`.
-pub fn load_page(server: &Server, path: &Path) -> Result<Arc<Page>, Exception> {
+pub fn load_page(server: &Server, path: &Path, opts: ParseOpts) -> Result<Arc<Page>, Exception> {
     let meta = std::fs::metadata(path)
         .map_err(|e| Exception::error(format!("could not stat \"{}\": {e}", path.display())))?;
     let mtime = meta
@@ -396,14 +396,14 @@ pub fn load_page(server: &Server, path: &Path) -> Result<Arc<Page>, Exception> {
     let len = meta.len();
     let key = path.to_string_lossy();
     if let Some(page) = server.adp_pages.get(&key) {
-        if page.mtime == mtime && page.size == len {
+        if page.is_current(mtime, len, opts) {
             return Ok(page);
         }
     }
     let bytes = std::fs::read(path)
         .map_err(|e| Exception::error(format!("could not read \"{}\": {e}", path.display())))?;
     let text = String::from_utf8_lossy(&bytes);
-    let page = Arc::new(Page::new(mtime, len, parse_text(server, &text)));
+    let page = Arc::new(Page::new(mtime, len, opts, parse_text(server, &text, opts)));
     server.adp_pages.set(&key, Arc::clone(&page), len as usize);
     Ok(page)
 }
@@ -459,10 +459,22 @@ pub fn include_ttl(
     args: &[String],
     ttl: Option<Duration>,
 ) -> ScriptResult {
+    let opts = state(interp)?.borrow().adp.opts;
+    source(interp, file, args, ttl, opts)
+}
+
+/// Run a file parsed with `opts` (`AdpSource`).
+fn source(
+    interp: &dyn Interp,
+    file: &str,
+    args: &[String],
+    ttl: Option<Duration>,
+    opts: ParseOpts,
+) -> ScriptResult {
     let path = resolve(interp, file)?;
     let st = state(interp)?;
     let server = Arc::clone(&st.borrow().server);
-    let page = load_page(&server, &path)?;
+    let page = load_page(&server, &path, opts)?;
     // TclPro debugging (AdpSource): count nested files once the debugger
     // runs, or start it for a file matching the page's debug pattern.
     let debug_file = {
@@ -571,20 +583,22 @@ fn include_code(interp: &dyn Interp, code: &AdpCode, path: &Path, args: &[String
 }
 
 /// Evaluate ADP text or a file, capturing and returning its output
-/// (`NsAdpEval` / `NsAdpSource`).
+/// (`NsAdpEval` / `NsAdpSource`).  It is parsed with `opts`, not with the
+/// interp's options, but the files it includes use those.
 pub fn eval_capture(
     interp: &dyn Interp,
     target: &str,
     is_file: bool,
     args: &[String],
+    opts: ParseOpts,
 ) -> ScriptResult {
     let st = state(interp)?;
     capture(&st, || {
         if is_file {
-            return include(interp, target, args);
+            return source(interp, target, args, None, opts);
         }
         let server = Arc::clone(&st.borrow().server);
-        let code = parse_text(&server, target);
+        let code = parse_text(&server, target, opts);
         let mut argv = vec![target.to_owned()];
         argv.extend_from_slice(args);
         let cwd = st

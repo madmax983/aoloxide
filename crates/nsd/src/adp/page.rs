@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::parse::{AdpCode, Block};
+use super::parse::{AdpCode, Block, ParseOpts};
 
 /// A parsed file, shared by every interp of a server.
 #[derive(Debug)]
@@ -22,6 +22,8 @@ pub struct Page {
     pub mtime: i64,
     /// Size of the file when it was read.
     pub size: u64,
+    /// The options `code` was parsed with.
+    pub opts: ParseOpts,
     /// The parsed file.
     pub code: AdpCode,
     cache: Mutex<PageCache>,
@@ -61,11 +63,17 @@ pub struct Build<'a> {
 }
 
 impl Page {
+    /// Whether this is the file as it is now, parsed with `opts`.
+    pub fn is_current(&self, mtime: i64, size: u64, opts: ParseOpts) -> bool {
+        self.mtime == mtime && self.size == size && self.opts == opts
+    }
+
     /// A page with no cached output.
-    pub fn new(mtime: i64, size: u64, code: AdpCode) -> Self {
+    pub fn new(mtime: i64, size: u64, opts: ParseOpts, code: AdpCode) -> Self {
         Self {
             mtime,
             size,
+            opts,
             code,
             cache: Mutex::default(),
         }
@@ -188,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_result_is_used_until_it_expires() {
-        let p = Page::new(0, 0, AdpCode::default());
+        let p = Page::new(0, 0, ParseOpts::default(), AdpCode::default());
         let t = Instant::now();
         build(p.lookup(t)).finish(text("one"), t, TTL);
         assert_eq!(hit(&p.lookup(t + TTL)), text("one"));
@@ -199,7 +207,7 @@ mod tests {
 
     #[test]
     fn an_expired_result_is_served_while_one_thread_replaces_it() {
-        let p = Page::new(0, 0, AdpCode::default());
+        let p = Page::new(0, 0, ParseOpts::default(), AdpCode::default());
         let t = Instant::now();
         build(p.lookup(t)).finish(text("old"), t, TTL);
         let later = t + TTL * 2;
@@ -211,7 +219,7 @@ mod tests {
 
     #[test]
     fn an_abandoned_build_leaves_the_page_buildable() {
-        let p = Page::new(0, 0, AdpCode::default());
+        let p = Page::new(0, 0, ParseOpts::default(), AdpCode::default());
         let t = Instant::now();
         drop(build(p.lookup(t)));
         build(p.lookup(t)).finish(text("old"), t, TTL);
@@ -222,7 +230,7 @@ mod tests {
 
     #[test]
     fn first_builds_do_not_wait_for_each_other() {
-        let p = Page::new(0, 0, AdpCode::default());
+        let p = Page::new(0, 0, ParseOpts::default(), AdpCode::default());
         let t = Instant::now();
         let (a, b) = (build(p.lookup(t)), build(p.lookup(t)));
         a.finish(text("a"), t, TTL);
@@ -233,7 +241,7 @@ mod tests {
 
     #[test]
     fn a_ttl_beyond_the_clock_never_expires() {
-        let p = Page::new(0, 0, AdpCode::default());
+        let p = Page::new(0, 0, ParseOpts::default(), AdpCode::default());
         let t = Instant::now();
         build(p.lookup(t)).finish(text("x"), t, Duration::MAX);
         hit(&p.lookup(t + TTL));

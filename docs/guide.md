@@ -159,7 +159,8 @@ Try <http://127.0.0.1:8000/hello.adp?name=Ada>.
 > **Escape what users send.**  Nothing is escaped for you.  Put every value that came from outside
 > through `ns_quotehtml` on its way into HTML.
 
-Each `<% %>` block is a complete script, so a loop has to open and close inside one block.  Variables
+Each `<% %>` block is a complete script, so a loop has to open and close inside one block (unless
+`singlescript` is on, which joins the page into one script).  Variables
 last until the end of the page.  An included page has its own variables and gets values as arguments.
 
 **Errors.**  When a script fails, the error goes to the server log and the rest of the page is still
@@ -190,6 +191,15 @@ proc price_tag {attrs} {
 ```html
 <p>Coffee: <price amount="3.5"></p>
 ```
+
+**Include a file you do not trust.**  With `ns_adp_ctl safe` on, the scripts written in included files
+are dropped, and only the text and your registered tags are left:
+
+```html
+<% ns_adp_ctl safe 1; ns_adp_include uploaded.adp; ns_adp_ctl safe 0 %>
+```
+
+`ns_adp_safeeval $text` does the same for a string.  The HTML itself is not checked.
 
 **Keep the output of a slow page.**  `ns_adp_include -cache` runs a page once and replays its output
 for a number of seconds:

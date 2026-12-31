@@ -93,7 +93,7 @@ pub struct AdpConfig {
     pub expire: bool,
     /// Enable debugging hooks.
     pub debug: bool,
-    /// Evaluate in a safe interp (unsupported; logged).
+    /// Drop the scripts written in pages (`safeeval`).
     pub safe: bool,
     /// Combine blocks into one script.
     pub single: bool,
