@@ -335,6 +335,11 @@ Modules:
       request tries again (AOLserver crashed);
     * with `ns_adp_ctl safe` on, the `-nocache` includes stay, because only
       the server's own code can have made them (AOLserver dropped them).
+51. An `nsperm` rule for `GET` also covers the other methods, unless the
+    method has its own rule for the same URL or one beneath it.  In
+    AOLserver a method without a rule was open, so a page protected only
+    for `GET` could be read with `HEAD` or `POST`.  No request is admitted
+    that AOLserver refused.
 
 ## Completeness
 
@@ -360,6 +365,7 @@ AOLserver itself:
 | `pool.rs` | pool transitions keep `idle ≤ current ≤ max`; enqueue never strands work while there is capacity |
 | `cache.rs` | inserts keep total size ≤ max; eviction removes only LRU entries |
 | `adpcache.rs` | the output cache of an ADP page: at most one thread replaces an expired result, others are served meanwhile and never wait, and a page is locked only while that thread builds, so a failed build cannot leave it locked; a page is only used with the parse options (`safe`, `singlescript`) it was parsed with |
+| `perm.rs` | `nsperm`: a caller the `GET` rule refuses gets in with another method only through that method's own rule at the same URL or beneath it; never looser than AOLserver's per-method lookup; `GET` is decided by its own rule alone |
 | `chan.rs` | `ns_chan` ownership: a channel is registered in some interp, held by the server's shared table, or closed, never two of these; `create`/`put` cut only an unshared channel, `get` gives it to exactly one interp |
 | `spool.rs` | request-body read-ahead: `mem + disk = read ≤ len ≤ maxupload`, one sink only (a spooled body buffers nothing, an in-memory request stays under `maxinput`), receives never over-read; chunked bodies spill without losing bytes |
 | `extproto.rs` | the nsext/nspd protocol: for every message nsext sends, the daemon's reply has the number of items nsext reads (on `ok` and on error); the connection returns to `Ready` after exactly one reply, never sends while a reply is outstanding, and stays `Dead` after an I/O or framing error; unanswered messages are never sent; list elements are read only for sizes within `maxElementSize` and a list ends only at `-1`.  nsext tracks the unread items of each reply from `Msg::reply` (the model's table) and drops a connection that falls out of step; the daemon is tested against the same table for every message |

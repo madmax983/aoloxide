@@ -7,6 +7,8 @@
 # ACTION can be: denygroup, allowgroup, denyuser, or allowuser
 # INHERITANCE can be: inherit or noinherit
 # METHOD can be: PUT, GET, POST, or any other supported method.
+#        A GET rule also covers the methods that have no rule of
+#        their own for the URL.
 # URL is the path relative to pageroot, such as /index.html or /images
 # ENTITY is either the name of a user or group, as specified in the
 #        passwd and group files.

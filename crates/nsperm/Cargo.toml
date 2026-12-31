@@ -13,6 +13,7 @@ ns-core = { path = "../ns-core" }
 ns-script = { path = "../ns-script" }
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 
 [lints]

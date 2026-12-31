@@ -502,8 +502,6 @@ staff:::ada
 
 ```text
 allowgroup inherit GET /admin staff
-allowgroup inherit HEAD /admin staff
-allowgroup inherit POST /admin staff
 ```
 
 `home/servers/main/pages/admin/index.adp`
@@ -512,10 +510,29 @@ allowgroup inherit POST /admin staff
 <p>Welcome, <%= [ns_quotehtml [ns_conn authuser]] %>.</p>
 ```
 
-> **List every method.**  A rule covers one method, and a method without a rule is open.  With only the
-> `GET` line, `curl -X POST http://127.0.0.1:8000/admin/` returns the page without a password.
+A `GET` rule covers every method, so `curl -X POST http://127.0.0.1:8000/admin/` needs the password too.
+A rule for another method covers only that method.  At the same URL or beneath it, it replaces the `GET`
+rule for that method; above it, both apply.
 
-Also know that these are DES `crypt` hashes, as in AOLserver.  They ignore everything after the eighth
+To let anyone `POST` to one URL under `/admin`, such as a webhook, add a rule that denies only a user
+nobody uses, and the anonymous user, whose name is `""`:
+
+```text
+denyuser inherit POST /admin/hook nobody
+```
+
+`passwd` (add)
+
+```text
+""::::::
+```
+
+> **The anonymous user passes every `deny` rule** that does not name it.  Pages with `allow` rules still
+> ask for a password.
+
+> **AOLserver differs.**  There a rule covers one method, and a method without a rule is open.
+
+The passwords are DES `crypt` hashes, as in AOLserver.  They ignore everything after the eighth
 character and are quick to crack, so treat `passwd` as a secret.  Basic authentication sends the
 password with every request, so use it over HTTPS.
 

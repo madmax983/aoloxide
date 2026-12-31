@@ -502,6 +502,7 @@ dependencies = [
  "ns-core",
  "ns-script",
  "nsd",
+ "proptest",
  "tempfile",
 ]
 
